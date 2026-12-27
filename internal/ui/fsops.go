@@ -62,22 +62,56 @@ type opStats struct {
 	appended int
 }
 
+// opProgress describes a point-in-time snapshot of a running file
+// operation so the UI can display the active source/destination paths,
+// per-file progress, overall progress, and item counts.
+type opProgress struct {
+	curSrc     string
+	curDst     string
+	fileDone   int64
+	fileTotal  int64
+	done       int64
+	total      int64
+	filesDone  int
+	filesTotal int
+}
+
+// progressFunc receives detailed progress snapshots from a file op.
+// Returning a non-nil error (such as context.Canceled) aborts the op.
+type progressFunc func(opProgress) error
+
 // copyOpts configures copy/move operations.
 type copyOpts struct {
 	mode       overwriteMode
 	rep        reporter
+	onProgress progressFunc
 	onConflict conflictResolver
 }
 
-// reporter receives progress updates from a file operation:
+// reporter receives byte progress updates from a file operation:
 // done bytes so far and the estimated total. Returning a non-nil
 // error aborts the operation.
 type reporter func(done, total int64) error
 
 // opFunc is a background file operation. It must honour ctx for
-// cancellation, report progress via rep, and resolve interactive
+// cancellation, report progress via prog, and resolve interactive
 // overwrite conflicts via ask.
-type opFunc func(ctx context.Context, rep reporter, ask conflictResolver) (opStats, error)
+type opFunc func(ctx context.Context, prog progressFunc, ask conflictResolver) (opStats, error)
+
+type displayPrefixer interface {
+	displayPrefix() string
+}
+
+// displayFSPath formats a path for UI display, prefixing remote SFTP or
+// SMB paths with their panel prefix (e.g. "sftp://host:/path").
+func displayFSPath(fsys fileSystem, p string) string {
+	if fsys != nil {
+		if dp, ok := fsys.(displayPrefixer); ok {
+			return dp.displayPrefix() + ":" + p
+		}
+	}
+	return p
+}
 
 // isSubpath reports whether dst is equal to src or lies inside src on
 // the local host filesystem.
@@ -150,18 +184,21 @@ func copyBetween(ctx context.Context, srcFS fileSystem, src string, dstFS fileSy
 		dstFS:      dstFS,
 		mode:       opts.mode,
 		rep:        opts.rep,
+		onProgress: opts.onProgress,
 		onConflict: opts.onConflict,
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
+		c.filesTotal = 1
 		err = c.copySymlink(ctx, src, dst, srcFS.Base(src), info)
 		return c.stats, err
 	}
 	if !info.IsDir() {
 		c.total = info.Size()
+		c.filesTotal = 1
 		err = c.copyFile(ctx, src, dst, srcFS.Base(src), info)
 		return c.stats, err
 	}
-	c.total = totalSizeFS(ctx, srcFS, src)
+	c.total, c.filesTotal = measureTreeFS(ctx, srcFS, src)
 	err = c.copyDir(ctx, src, dst, "")
 	return c.stats, err
 }
@@ -209,6 +246,7 @@ func moveBetween(ctx context.Context, srcFS fileSystem, src string, dstFS fileSy
 		dstFS:      dstFS,
 		mode:       opts.mode,
 		rep:        opts.rep,
+		onProgress: opts.onProgress,
 		onConflict: opts.onConflict,
 	}
 
@@ -216,8 +254,19 @@ func moveBetween(ctx context.Context, srcFS fileSystem, src string, dstFS fileSy
 	// otherwise copy + remove.
 	if errors.Is(dstErr, os.ErrNotExist) {
 		if sameFS {
+			var sz int64
+			if !info.IsDir() && info.Mode()&os.ModeSymlink == 0 {
+				sz = info.Size()
+			}
+			c.total = sz
+			c.filesTotal = 1
+			if err := c.beginFile(displayFSPath(srcFS, src), displayFSPath(dstFS, dst), sz); err != nil {
+				return c.stats, err
+			}
 			if err := srcFS.Rename(src, dst); err == nil {
 				c.stats.copied++
+				c.filesDone = 1
+				_ = c.report(sz)
 				return c.stats, nil
 			} else if !errors.Is(err, syscall.EXDEV) {
 				return c.stats, err
@@ -237,16 +286,18 @@ func moveBetween(ctx context.Context, srcFS fileSystem, src string, dstFS fileSy
 
 	// Destination already exists.
 	if info.Mode()&os.ModeSymlink != 0 {
+		c.filesTotal = 1
 		_, err = c.moveSymlink(ctx, src, dst, srcFS.Base(src), info, dstInfo)
 		return c.stats, err
 	}
 	if !info.IsDir() {
 		c.total = info.Size()
+		c.filesTotal = 1
 		_, err = c.moveFile(ctx, src, dst, srcFS.Base(src), info, dstInfo)
 		return c.stats, err
 	}
 	// Merging source directory into existing destination directory.
-	c.total = totalSizeFS(ctx, srcFS, src)
+	c.total, c.filesTotal = measureTreeFS(ctx, srcFS, src)
 	_, err = c.moveDir(ctx, src, dst, "")
 	return c.stats, err
 }
@@ -258,9 +309,16 @@ type copier struct {
 	dstFS      fileSystem
 	mode       overwriteMode
 	rep        reporter
+	onProgress progressFunc
 	onConflict conflictResolver
 	done       int64
 	total      int64
+	curSrc     string
+	curDst     string
+	fileDone   int64
+	fileTotal  int64
+	filesDone  int
+	filesTotal int
 	stats      opStats
 }
 
@@ -268,14 +326,47 @@ func (c *copier) sameFS() bool {
 	return c.srcFS != nil && c.dstFS != nil && c.srcFS.ID() == c.dstFS.ID()
 }
 
-// report adds n freshly processed bytes to the running total and
-// forwards the combined progress to the UI.
+func (c *copier) emitProgress() error {
+	if c.onProgress != nil {
+		return c.onProgress(opProgress{
+			curSrc:     c.curSrc,
+			curDst:     c.curDst,
+			fileDone:   c.fileDone,
+			fileTotal:  c.fileTotal,
+			done:       c.done,
+			total:      c.total,
+			filesDone:  c.filesDone,
+			filesTotal: c.filesTotal,
+		})
+	}
+	if c.rep != nil {
+		return c.rep(c.done, c.total)
+	}
+	return nil
+}
+
+// beginFile updates the active source/destination paths and resets the
+// per-file byte counter before transferring a new entry.
+func (c *copier) beginFile(src, dst string, size int64) error {
+	c.curSrc = src
+	c.curDst = dst
+	c.fileDone = 0
+	c.fileTotal = size
+	return c.emitProgress()
+}
+
+// report adds n freshly processed bytes to both the current-file and
+// running total counters and forwards the combined progress to the UI.
 func (c *copier) report(n int64) error {
 	c.done += n
-	if c.rep == nil {
-		return nil
-	}
-	return c.rep(c.done, c.total)
+	c.fileDone += n
+	return c.emitProgress()
+}
+
+// finishFile marks the active entry completed and emits an updated snapshot.
+func (c *copier) finishFile() error {
+	c.filesDone++
+	return c.emitProgress()
 }
 
 // fileDecision is the concrete action for a single colliding file after
@@ -359,6 +450,9 @@ func (c *copier) copySymlink(ctx context.Context, src, dst, relName string, srcI
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if err := c.beginFile(displayFSPath(c.srcFS, src), displayFSPath(c.dstFS, dst), 0); err != nil {
+		return err
+	}
 	if dstInfo, err := c.dstFS.Lstat(dst); err == nil {
 		dec, rerr := c.resolveConflict(ctx, src, dst, relName, srcInfo, dstInfo)
 		if rerr != nil {
@@ -367,7 +461,7 @@ func (c *copier) copySymlink(ctx context.Context, src, dst, relName string, srcI
 		switch dec {
 		case decSkip:
 			c.stats.skipped++
-			return nil
+			return c.finishFile()
 		case decAppend:
 			return fmt.Errorf("cannot append symlink: %s", relName)
 		}
@@ -385,11 +479,14 @@ func (c *copier) copySymlink(ctx context.Context, src, dst, relName string, srcI
 		return err
 	}
 	c.stats.copied++
-	return nil
+	return c.finishFile()
 }
 
 func (c *copier) moveSymlink(ctx context.Context, src, dst, relName string, srcInfo, dstInfo os.FileInfo) (bool, error) {
 	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if err := c.beginFile(displayFSPath(c.srcFS, src), displayFSPath(c.dstFS, dst), 0); err != nil {
 		return false, err
 	}
 	if dstInfo != nil {
@@ -400,7 +497,7 @@ func (c *copier) moveSymlink(ctx context.Context, src, dst, relName string, srcI
 		switch dec {
 		case decSkip:
 			c.stats.skipped++
-			return false, nil
+			return false, c.finishFile()
 		case decAppend:
 			return false, fmt.Errorf("cannot append symlink: %s", relName)
 		}
@@ -408,7 +505,7 @@ func (c *copier) moveSymlink(ctx context.Context, src, dst, relName string, srcI
 	if c.sameFS() {
 		if err := c.srcFS.Rename(src, dst); err == nil {
 			c.stats.copied++
-			return true, nil
+			return true, c.finishFile()
 		} else if !errors.Is(err, syscall.EXDEV) {
 			return false, err
 		}
@@ -430,11 +527,14 @@ func (c *copier) moveSymlink(ctx context.Context, src, dst, relName string, srcI
 		return false, err
 	}
 	c.stats.copied++
-	return true, nil
+	return true, c.finishFile()
 }
 
 func (c *copier) copyFile(ctx context.Context, src, dst, relName string, srcInfo os.FileInfo) error {
 	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := c.beginFile(displayFSPath(c.srcFS, src), displayFSPath(c.dstFS, dst), srcInfo.Size()); err != nil {
 		return err
 	}
 	if dstInfo, err := c.dstFS.Lstat(dst); err == nil {
@@ -445,13 +545,14 @@ func (c *copier) copyFile(ctx context.Context, src, dst, relName string, srcInfo
 		switch dec {
 		case decSkip:
 			c.stats.skipped++
+			c.filesDone++
 			return c.report(srcInfo.Size())
 		case decAppend:
 			if err := c.appendFile(ctx, src, dst, dstInfo); err != nil {
 				return err
 			}
 			c.stats.appended++
-			return nil
+			return c.finishFile()
 		case decWrite:
 			// If destination is a symlink, remove the link itself rather
 			// than writing through it to its target.
@@ -468,11 +569,14 @@ func (c *copier) copyFile(ctx context.Context, src, dst, relName string, srcInfo
 		return err
 	}
 	c.stats.copied++
-	return nil
+	return c.finishFile()
 }
 
 func (c *copier) moveFile(ctx context.Context, src, dst, relName string, srcInfo, dstInfo os.FileInfo) (bool, error) {
 	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if err := c.beginFile(displayFSPath(c.srcFS, src), displayFSPath(c.dstFS, dst), srcInfo.Size()); err != nil {
 		return false, err
 	}
 	if dstInfo != nil {
@@ -483,6 +587,7 @@ func (c *copier) moveFile(ctx context.Context, src, dst, relName string, srcInfo
 		switch dec {
 		case decSkip:
 			c.stats.skipped++
+			c.filesDone++
 			return false, c.report(srcInfo.Size())
 		case decAppend:
 			if err := c.appendFile(ctx, src, dst, dstInfo); err != nil {
@@ -492,12 +597,13 @@ func (c *copier) moveFile(ctx context.Context, src, dst, relName string, srcInfo
 				return false, err
 			}
 			c.stats.appended++
-			return true, nil
+			return true, c.finishFile()
 		}
 	}
 	if c.sameFS() {
 		if err := c.srcFS.Rename(src, dst); err == nil {
 			c.stats.copied++
+			c.filesDone++
 			return true, c.report(srcInfo.Size())
 		} else if !errors.Is(err, syscall.EXDEV) {
 			return false, err
@@ -516,7 +622,7 @@ func (c *copier) moveFile(ctx context.Context, src, dst, relName string, srcInfo
 		return false, err
 	}
 	c.stats.copied++
-	return true, nil
+	return true, c.finishFile()
 }
 
 func (c *copier) writeFile(ctx context.Context, src, dst string, srcInfo os.FileInfo) error {
@@ -720,8 +826,16 @@ func (c *copier) moveDir(ctx context.Context, src, dst, relBase string) (bool, e
 		if info.IsDir() {
 			if dstInfo == nil {
 				if c.sameFS() {
+					subBytes, subFiles := measureTreeFS(ctx, c.srcFS, s)
+					if err := c.beginFile(displayFSPath(c.srcFS, s), displayFSPath(c.dstFS, d), subBytes); err != nil {
+						return false, err
+					}
 					if err := c.srcFS.Rename(s, d); err == nil {
 						c.stats.copied++
+						c.filesDone += subFiles
+						if err := c.report(subBytes); err != nil {
+							return false, err
+						}
 						continue
 					} else if !errors.Is(err, syscall.EXDEV) {
 						return false, err
@@ -791,6 +905,21 @@ func removeTree(ctx context.Context, path string) error {
 // while honoring ctx cancellation on every entry. Symlinks are removed
 // as links, never followed.
 func removeBetween(ctx context.Context, fsys fileSystem, target string) error {
+	return removeBetweenWithProgress(ctx, fsys, target, nil)
+}
+
+// removeBetweenWithProgress deletes target on fsys while reporting the
+// active entry path and item count via prog.
+func removeBetweenWithProgress(ctx context.Context, fsys fileSystem, target string, prog progressFunc) error {
+	var total int64
+	if prog != nil {
+		total = countDeleteEntriesFS(ctx, fsys, target)
+	}
+	var done int64
+	return removeBetweenWalk(ctx, fsys, target, &done, total, prog)
+}
+
+func removeBetweenWalk(ctx context.Context, fsys fileSystem, target string, done *int64, total int64, prog progressFunc) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -799,21 +928,69 @@ func removeBetween(ctx context.Context, fsys fileSystem, target string) error {
 		return err
 	}
 	if !info.IsDir() {
-		return fsys.Remove(target)
+		if prog != nil {
+			if err := prog(opProgress{
+				curSrc:     displayFSPath(fsys, target),
+				done:       *done,
+				total:      total,
+				filesDone:  int(*done),
+				filesTotal: int(total),
+			}); err != nil {
+				return err
+			}
+		}
+		if err := fsys.Remove(target); err != nil {
+			return err
+		}
+		*done++
+		if prog != nil {
+			return prog(opProgress{
+				curSrc:     displayFSPath(fsys, target),
+				done:       *done,
+				total:      total,
+				filesDone:  int(*done),
+				filesTotal: int(total),
+			})
+		}
+		return nil
 	}
 	items, err := fsys.ReadDir(target)
 	if err != nil {
 		return err
 	}
 	for _, it := range items {
-		if err := removeBetween(ctx, fsys, fsys.Join(target, it.Name())); err != nil {
+		if err := removeBetweenWalk(ctx, fsys, fsys.Join(target, it.Name()), done, total, prog); err != nil {
 			return err
 		}
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return fsys.Remove(target)
+	if prog != nil {
+		if err := prog(opProgress{
+			curSrc:     displayFSPath(fsys, target),
+			done:       *done,
+			total:      total,
+			filesDone:  int(*done),
+			filesTotal: int(total),
+		}); err != nil {
+			return err
+		}
+	}
+	if err := fsys.Remove(target); err != nil {
+		return err
+	}
+	*done++
+	if prog != nil {
+		return prog(opProgress{
+			curSrc:     displayFSPath(fsys, target),
+			done:       *done,
+			total:      total,
+			filesDone:  int(*done),
+			filesTotal: int(total),
+		})
+	}
+	return nil
 }
 
 // copyManyBetween copies multiple entries from srcFS into dstDir on
@@ -833,6 +1010,7 @@ func copyManyBetween(ctx context.Context, srcFS fileSystem, srcs []string, dstFS
 	infos := make([]os.FileInfo, len(srcs))
 	dsts := make([]string, len(srcs))
 	var total int64
+	totalFiles := 0
 	for i, src := range srcs {
 		if err := ctx.Err(); err != nil {
 			return opStats{}, err
@@ -860,12 +1038,15 @@ func copyManyBetween(ctx context.Context, srcFS fileSystem, srcs []string, dstFS
 		}
 		infos[i] = info
 		dsts[i] = dst
-		if info.Mode()&os.ModeSymlink == 0 {
-			if info.IsDir() {
-				total += totalSizeFS(ctx, srcFS, src)
-			} else {
-				total += info.Size()
-			}
+		if info.Mode()&os.ModeSymlink != 0 {
+			totalFiles++
+		} else if info.IsDir() {
+			b, n := measureTreeFS(ctx, srcFS, src)
+			total += b
+			totalFiles += n
+		} else {
+			total += info.Size()
+			totalFiles++
 		}
 	}
 
@@ -878,8 +1059,10 @@ func copyManyBetween(ctx context.Context, srcFS fileSystem, srcs []string, dstFS
 		dstFS:      dstFS,
 		mode:       opts.mode,
 		rep:        opts.rep,
+		onProgress: opts.onProgress,
 		onConflict: opts.onConflict,
 		total:      total,
+		filesTotal: totalFiles,
 	}
 	for i, src := range srcs {
 		if err := ctx.Err(); err != nil {
@@ -924,7 +1107,9 @@ func moveManyBetween(ctx context.Context, srcFS fileSystem, srcs []string, dstFS
 	infos := make([]os.FileInfo, len(srcs))
 	dsts := make([]string, len(srcs))
 	itemSizes := make([]int64, len(srcs))
+	itemCounts := make([]int, len(srcs))
 	var total int64
+	totalFiles := 0
 	for i, src := range srcs {
 		if err := ctx.Err(); err != nil {
 			return opStats{}, err
@@ -952,14 +1137,16 @@ func moveManyBetween(ctx context.Context, srcFS fileSystem, srcs []string, dstFS
 		}
 		infos[i] = info
 		dsts[i] = dst
-		if info.Mode()&os.ModeSymlink == 0 {
-			if info.IsDir() {
-				itemSizes[i] = totalSizeFS(ctx, srcFS, src)
-			} else {
-				itemSizes[i] = info.Size()
-			}
-			total += itemSizes[i]
+		if info.Mode()&os.ModeSymlink != 0 {
+			itemCounts[i] = 1
+		} else if info.IsDir() {
+			itemSizes[i], itemCounts[i] = measureTreeFS(ctx, srcFS, src)
+		} else {
+			itemSizes[i] = info.Size()
+			itemCounts[i] = 1
 		}
+		total += itemSizes[i]
+		totalFiles += itemCounts[i]
 	}
 
 	if err := dstFS.MkdirAll(dstDir, 0o755); err != nil {
@@ -971,8 +1158,10 @@ func moveManyBetween(ctx context.Context, srcFS fileSystem, srcs []string, dstFS
 		dstFS:      dstFS,
 		mode:       opts.mode,
 		rep:        opts.rep,
+		onProgress: opts.onProgress,
 		onConflict: opts.onConflict,
 		total:      total,
+		filesTotal: totalFiles,
 	}
 	for i, src := range srcs {
 		if err := ctx.Err(); err != nil {
@@ -984,8 +1173,12 @@ func moveManyBetween(ctx context.Context, srcFS fileSystem, srcs []string, dstFS
 		dstInfo, dstErr := dstFS.Lstat(dst)
 		if errors.Is(dstErr, os.ErrNotExist) {
 			if sameFS {
+				if err := c.beginFile(displayFSPath(srcFS, src), displayFSPath(dstFS, dst), itemSizes[i]); err != nil {
+					return c.stats, err
+				}
 				if err := srcFS.Rename(src, dst); err == nil {
 					c.stats.copied++
+					c.filesDone += itemCounts[i]
 					if err := c.report(itemSizes[i]); err != nil {
 						return c.stats, err
 					}
@@ -1034,29 +1227,73 @@ func moveManyBetween(ctx context.Context, srcFS fileSystem, srcs []string, dstFS
 	return c.stats, nil
 }
 
-// removeManyBetween deletes multiple targets on fsys, reporting item
-// progress via rep and honoring ctx cancellation on every entry.
-func removeManyBetween(ctx context.Context, fsys fileSystem, targets []string, rep reporter) error {
-	total := int64(len(targets))
-	for i, target := range targets {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		if err := removeBetween(ctx, fsys, target); err != nil {
-			return err
-		}
-		if rep != nil {
-			if err := rep(int64(i+1), total); err != nil {
+// removeManyBetween deletes multiple targets on fsys, reporting each
+// entry path and item progress via prog while honoring ctx cancellation.
+func removeManyBetween(ctx context.Context, fsys fileSystem, targets []string, prog progressFunc) error {
+	var total int64
+	if prog != nil {
+		for _, target := range targets {
+			if err := ctx.Err(); err != nil {
 				return err
 			}
+			total += countDeleteEntriesFS(ctx, fsys, target)
+		}
+	}
+	var done int64
+	for _, target := range targets {
+		if err := removeBetweenWalk(ctx, fsys, target, &done, total, prog); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
-// totalSizeFS sums the sizes of all regular files under root on fsys.
-// Individual read errors are skipped, not fatal.
-func totalSizeFS(ctx context.Context, fsys fileSystem, root string) int64 {
+// measureTreeFS returns the total byte size and count of files/symlinks
+// under root on fsys. Individual read errors are skipped, not fatal.
+func measureTreeFS(ctx context.Context, fsys fileSystem, root string) (int64, int) {
+	if ctx.Err() != nil {
+		return 0, 0
+	}
+	info, err := fsys.Lstat(root)
+	if err != nil {
+		return 0, 0
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return 0, 1
+	}
+	if info.Mode().IsRegular() {
+		return info.Size(), 1
+	}
+	if !info.IsDir() {
+		return 0, 0
+	}
+	items, err := fsys.ReadDir(root)
+	if err != nil {
+		return 0, 0
+	}
+	var total int64
+	count := 0
+	for _, it := range items {
+		if ctx.Err() != nil {
+			return total, count
+		}
+		if it.Mode()&os.ModeSymlink != 0 {
+			count++
+		} else if it.Mode().IsRegular() {
+			total += it.Size()
+			count++
+		} else if it.IsDir() {
+			b, n := measureTreeFS(ctx, fsys, fsys.Join(root, it.Name()))
+			total += b
+			count += n
+		}
+	}
+	return total, count
+}
+
+// countDeleteEntriesFS counts all files, symlinks, and directories
+// under root (inclusive) that removeBetweenWalk will remove.
+func countDeleteEntriesFS(ctx context.Context, fsys fileSystem, root string) int64 {
 	if ctx.Err() != nil {
 		return 0
 	}
@@ -1064,26 +1301,23 @@ func totalSizeFS(ctx context.Context, fsys fileSystem, root string) int64 {
 	if err != nil {
 		return 0
 	}
-	if info.Mode().IsRegular() {
-		return info.Size()
-	}
-	if !info.IsDir() {
-		return 0
+	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return 1
 	}
 	items, err := fsys.ReadDir(root)
 	if err != nil {
-		return 0
+		return 1
 	}
-	var total int64
+	var count int64 = 1
 	for _, it := range items {
 		if ctx.Err() != nil {
-			return total
+			return count
 		}
-		if it.Mode().IsRegular() {
-			total += it.Size()
-		} else if it.IsDir() && it.Mode()&os.ModeSymlink == 0 {
-			total += totalSizeFS(ctx, fsys, fsys.Join(root, it.Name()))
+		if it.IsDir() && it.Mode()&os.ModeSymlink == 0 {
+			count += countDeleteEntriesFS(ctx, fsys, fsys.Join(root, it.Name()))
+		} else {
+			count++
 		}
 	}
-	return total
+	return count
 }

@@ -13,7 +13,7 @@ import (
 )
 
 // Messages sent by background file operations.
-type opProgressMsg struct{ done, total int64 }
+type opProgressMsg struct{ progress opProgress }
 type opConflictMsg struct {
 	info  conflictInfo
 	reply chan conflictAction
@@ -60,6 +60,13 @@ type model struct {
 	lastSelectMask   string // remembered wildcard mask for +/- selection dialogs
 	opDoneN          int64
 	opTotalN         int64
+	opCurSrc         string // active source file/path being copied, moved, extracted, or deleted
+	opCurDst         string // active destination path (copy/move/extract)
+	opFileDone       int64  // bytes transferred for the active file
+	opFileTotal      int64  // total bytes of the active file
+	opFilesDone      int    // completed files/items in the current op
+	opFilesTotal     int    // total planned files/items in the current op
+	opStart          time.Time
 	opCh             chan tea.Msg
 	opCancel         context.CancelFunc
 	conflictReply    chan conflictAction   // non-nil while worker is paused on File Exists dialog
@@ -175,7 +182,16 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case opProgressMsg:
 		if m.busy {
-			m.opDoneN, m.opTotalN = msg.done, msg.total
+			p := msg.progress
+			m.opDoneN, m.opTotalN = p.done, p.total
+			if p.curSrc != "" {
+				m.opCurSrc = p.curSrc
+			}
+			if p.curDst != "" {
+				m.opCurDst = p.curDst
+			}
+			m.opFileDone, m.opFileTotal = p.fileDone, p.fileTotal
+			m.opFilesDone, m.opFilesTotal = p.filesDone, p.filesTotal
 			return m, m.waitOp()
 		}
 		return m, nil
@@ -955,8 +971,8 @@ func (m *model) commitCopyMoveDialog(p *popup, pend pendingOp) (tea.Model, tea.C
 			if pend.clearTags {
 				m.opClearTagsPanel = m.active
 			}
-			return m, m.startOp("extracting", pend.name, func(ctx context.Context, rep reporter, ask conflictResolver) (opStats, error) {
-				return extractManyArchiveToFS(ctx, pend.archive, pend.archInners, dstFS, dstDir, copyOpts{mode: mode, rep: rep, onConflict: ask})
+			return m, m.startOp("extracting", pend.name, func(ctx context.Context, prog progressFunc, ask conflictResolver) (opStats, error) {
+				return extractManyArchiveToFS(ctx, pend.archive, pend.archInners, dstFS, dstDir, copyOpts{mode: mode, onProgress: prog, onConflict: ask})
 			})
 		}
 		sameFS := srcFS.ID() == dstFS.ID()
@@ -981,12 +997,12 @@ func (m *model) commitCopyMoveDialog(p *popup, pend pendingOp) (tea.Model, tea.C
 			if pend.clearTags {
 				m.opClearTagsPanel = m.active
 			}
-			return m, m.startOp("copying", pend.name, func(ctx context.Context, rep reporter, ask conflictResolver) (opStats, error) {
-				return copyManyBetween(ctx, srcFS, pend.srcs, dstFS, dstDir, copyOpts{mode: mode, rep: rep, onConflict: ask})
+			return m, m.startOp("copying", pend.name, func(ctx context.Context, prog progressFunc, ask conflictResolver) (opStats, error) {
+				return copyManyBetween(ctx, srcFS, pend.srcs, dstFS, dstDir, copyOpts{mode: mode, onProgress: prog, onConflict: ask})
 			})
 		}
-		return m, m.startOp("moving", pend.name, func(ctx context.Context, rep reporter, ask conflictResolver) (opStats, error) {
-			return moveManyBetween(ctx, srcFS, pend.srcs, dstFS, dstDir, copyOpts{mode: mode, rep: rep, onConflict: ask})
+		return m, m.startOp("moving", pend.name, func(ctx context.Context, prog progressFunc, ask conflictResolver) (opStats, error) {
+			return moveManyBetween(ctx, srcFS, pend.srcs, dstFS, dstDir, copyOpts{mode: mode, onProgress: prog, onConflict: ask})
 		})
 	}
 
@@ -1000,8 +1016,8 @@ func (m *model) commitCopyMoveDialog(p *popup, pend pendingOp) (tea.Model, tea.C
 		if pend.clearTags {
 			m.opClearTagsPanel = m.active
 		}
-		return m, m.startOp("extracting", pend.name, func(ctx context.Context, rep reporter, ask conflictResolver) (opStats, error) {
-			return extractArchiveToFS(ctx, pend.archive, pend.archInner, dstFS, dst, copyOpts{mode: mode, rep: rep, onConflict: ask})
+		return m, m.startOp("extracting", pend.name, func(ctx context.Context, prog progressFunc, ask conflictResolver) (opStats, error) {
+			return extractArchiveToFS(ctx, pend.archive, pend.archInner, dstFS, dst, copyOpts{mode: mode, onProgress: prog, onConflict: ask})
 		})
 	}
 
@@ -1039,13 +1055,13 @@ func (m *model) commitCopyMoveDialog(p *popup, pend pendingOp) (tea.Model, tea.C
 		if pend.clearTags {
 			m.opClearTagsPanel = m.active
 		}
-		return m, m.startOp("copying", pend.name, func(ctx context.Context, rep reporter, ask conflictResolver) (opStats, error) {
-			return copyBetween(ctx, srcFS, pend.src, dstFS, dst, copyOpts{mode: mode, rep: rep, onConflict: ask})
+		return m, m.startOp("copying", pend.name, func(ctx context.Context, prog progressFunc, ask conflictResolver) (opStats, error) {
+			return copyBetween(ctx, srcFS, pend.src, dstFS, dst, copyOpts{mode: mode, onProgress: prog, onConflict: ask})
 		})
 	}
 	m.opSelectAfter = selectAfter
-	return m, m.startOp("moving", pend.name, func(ctx context.Context, rep reporter, ask conflictResolver) (opStats, error) {
-		return moveBetween(ctx, srcFS, pend.src, dstFS, dst, copyOpts{mode: mode, rep: rep, onConflict: ask})
+	return m, m.startOp("moving", pend.name, func(ctx context.Context, prog progressFunc, ask conflictResolver) (opStats, error) {
+		return moveBetween(ctx, srcFS, pend.src, dstFS, dst, copyOpts{mode: mode, onProgress: prog, onConflict: ask})
 	})
 }
 
@@ -1170,8 +1186,8 @@ func (m *model) startDeleteOp(srcFS fileSystem, src string) (tea.Model, tea.Cmd)
 	if srcFS == nil {
 		srcFS = hostFS
 	}
-	return m, m.startOp("deleting", srcFS.Base(src), func(ctx context.Context, _ reporter, _ conflictResolver) (opStats, error) {
-		return opStats{}, removeBetween(ctx, srcFS, src)
+	return m, m.startOp("deleting", srcFS.Base(src), func(ctx context.Context, prog progressFunc, _ conflictResolver) (opStats, error) {
+		return opStats{}, removeBetweenWithProgress(ctx, srcFS, src, prog)
 	})
 }
 
@@ -1181,9 +1197,17 @@ func (m *model) startDeleteManyOp(srcFS fileSystem, srcs []string) (tea.Model, t
 		srcFS = hostFS
 	}
 	subj := fmt.Sprintf("%d items", len(srcs))
-	return m, m.startOp("deleting", subj, func(ctx context.Context, rep reporter, _ conflictResolver) (opStats, error) {
-		return opStats{}, removeManyBetween(ctx, srcFS, srcs, rep)
+	return m, m.startOp("deleting", subj, func(ctx context.Context, prog progressFunc, _ conflictResolver) (opStats, error) {
+		return opStats{}, removeManyBetween(ctx, srcFS, srcs, prog)
 	})
+}
+
+func (m *model) resetOpProgress() {
+	m.opDoneN, m.opTotalN = 0, 0
+	m.opCurSrc, m.opCurDst = "", ""
+	m.opFileDone, m.opFileTotal = 0, 0
+	m.opFilesDone, m.opFilesTotal = 0, 0
+	m.opStart = time.Time{}
 }
 
 // startOp runs fn on a background goroutine and wires progress,
@@ -1198,17 +1222,26 @@ func (m *model) startOp(label, subj string, fn opFunc) tea.Cmd {
 	m.busy = true
 	m.opLabel = label
 	m.opSubj = subj
-	m.opDoneN, m.opTotalN = 0, 0
+	m.resetOpProgress()
+	m.opStart = m.nowTime()
 	m.opCh = ch
 	m.opCancel = cancel
 	m.conflictReply = nil
 
 	go func() {
-		rep := func(done, total int64) error {
+		prog := func(p opProgress) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			// Drop intermediate progress frames if the UI channel is
+			// already full so fast local disk copies never stall on
+			// terminal rendering. Conflicts and completion always block.
 			select {
-			case ch <- opProgressMsg{done: done, total: total}:
+			case ch <- opProgressMsg{progress: p}:
 				return ctx.Err()
 			case <-ctx.Done():
+				return ctx.Err()
+			default:
 				return ctx.Err()
 			}
 		}
@@ -1226,7 +1259,7 @@ func (m *model) startOp(label, subj string, fn opFunc) tea.Cmd {
 				return actCancel, ctx.Err()
 			}
 		}
-		stats, err := fn(ctx, rep, ask)
+		stats, err := fn(ctx, prog, ask)
 		ch <- opDoneMsg{stats: stats, err: err}
 		close(ch)
 	}()
@@ -1242,7 +1275,7 @@ func (m *model) finishOp(stats opStats, err error) (tea.Model, tea.Cmd) {
 	m.conflictReply = nil
 	m.opLabel, m.opSubj, m.opSelectAfter = "", "", ""
 	m.opClearTagsPanel = -1
-	m.opDoneN, m.opTotalN = 0, 0
+	m.resetOpProgress()
 
 	if err == nil && clearTagsPanel >= 0 && clearTagsPanel < len(m.panels) {
 		m.panels[clearTagsPanel].clearTags()
@@ -1326,17 +1359,21 @@ func (m *model) waitOp() tea.Cmd {
 
 // progressText describes the running operation for the status bar.
 func (m *model) progressText() string {
+	subj := m.opSubj
+	if m.opCurSrc != "" {
+		subj = filepath.Base(m.opCurSrc)
+	}
 	if m.opTotalN > 0 {
 		pct := float64(m.opDoneN) / float64(m.opTotalN) * 100
 		if m.opLabel == "scanning" || m.opLabel == "deleting" {
-			return fmt.Sprintf("%s %s: %d / %d (%.0f%%)", m.opLabel, m.opSubj,
+			return fmt.Sprintf("%s %s: %d / %d (%.0f%%)", m.opLabel, subj,
 				m.opDoneN, m.opTotalN, pct)
 		}
-		return fmt.Sprintf("%s %s: %s / %s (%.0f%%)", m.opLabel, m.opSubj,
+		return fmt.Sprintf("%s %s: %s / %s (%.0f%%)", m.opLabel, subj,
 			humanSize(m.opDoneN), humanSize(m.opTotalN), pct)
 	}
 	if m.opDoneN > 0 {
-		return fmt.Sprintf("%s %s: %s", m.opLabel, m.opSubj, humanSize(m.opDoneN))
+		return fmt.Sprintf("%s %s: %s", m.opLabel, subj, humanSize(m.opDoneN))
 	}
-	return fmt.Sprintf("%s %s…", m.opLabel, m.opSubj)
+	return fmt.Sprintf("%s %s…", m.opLabel, subj)
 }

@@ -1,6 +1,8 @@
 package ui
 
 import (
+	"archive/zip"
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -514,24 +516,241 @@ func TestRenameOverwritePopup(t *testing.T) {
 }
 
 func TestProgressPopupRenders(t *testing.T) {
+	now := time.Date(2026, 12, 27, 16, 0, 4, 0, time.UTC)
 	m := NewModel(t.TempDir()).(*model)
+	m.now = func() time.Time { return now }
 	m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
 
+	// 1. Single-file copy shows title, source/dest paths, single bar, bytes, speed, elapsed, and [ Cancel ].
 	m.busy = true
 	m.opLabel = "copying"
 	m.opSubj = "big.bin"
-	m.opDoneN, m.opTotalN = 50, 100
+	m.opCurSrc = "/src/project/big.bin"
+	m.opCurDst = "/dst/backup/big.bin"
+	m.opFileDone, m.opFileTotal = 2*1024*1024, 4*1024*1024
+	m.opDoneN, m.opTotalN = 2*1024*1024, 4*1024*1024
+	m.opFilesDone, m.opFilesTotal = 0, 1
+	m.opStart = now.Add(-4 * time.Second)
 
-	view := m.View()
-	for _, want := range []string{"copying: big.bin", "█", "░", "50.0%", "Esc: Cancel"} {
-		if !strings.Contains(view, want) {
-			t.Errorf("progress popup missing %q", want)
+	rawView := m.View()
+	plainView := stripSGR(rawView)
+	for _, want := range []string{
+		"Copy",
+		"Copying the file",
+		"/src/project/big.bin",
+		"/dst/backup/big.bin",
+		"█", "░", "50.0%",
+		"2.0M / 4.0M",
+		"512.0K/s",
+		"00:04",
+		"[ Cancel ]",
+	} {
+		if !strings.Contains(plainView, want) {
+			t.Errorf("single-file progress popup missing %q:\n%s", want, plainView)
 		}
 	}
-	for i, ln := range strings.Split(view, "\n") {
+	if !strings.Contains(rawView, m.theme.ProgressFill) || !strings.Contains(rawView, m.theme.ProgressTrack) {
+		t.Error("progress popup missing theme ProgressFill/ProgressTrack colors")
+	}
+	if strings.Contains(plainView, "Total") {
+		t.Errorf("single-file copy should not render a redundant Total bar:\n%s", plainView)
+	}
+	lines := strings.Split(rawView, "\n")
+	if len(lines) != 24 {
+		t.Fatalf("progress view height = %d, want 24", len(lines))
+	}
+	for i, ln := range lines {
 		if vw := visWidth(ln); vw != 80 {
 			t.Errorf("progress view row %d width = %d, want 80", i, vw)
 		}
+		if i >= 2 && i <= 20 {
+			pl := stripSGR(ln)
+			if !strings.HasPrefix(pl, "║") && !strings.HasPrefix(pl, "╟") {
+				t.Errorf("progress view row %d lost left panel border: %q", i, pl)
+			}
+			if !strings.HasSuffix(pl, "║") && !strings.HasSuffix(pl, "╢") {
+				t.Errorf("progress view row %d lost right panel border: %q", i, pl)
+			}
+		}
+	}
+
+	// 2. Multi-file copy shows both File and Total bars plus file counter and left-truncated long paths.
+	m.opSubj = "5 items"
+	m.opCurSrc = "/very/deep/nested/source/directory/structure/that/exceeds/width/report_final.pdf"
+	m.opCurDst = "/very/deep/nested/destination/directory/structure/that/exceeds/width/report_final.pdf"
+	m.opFileDone, m.opFileTotal = 250, 1000
+	m.opDoneN, m.opTotalN = 6000, 10000
+	m.opFilesDone, m.opFilesTotal = 2, 5
+
+	multiView := stripSGR(m.View())
+	for _, want := range []string{
+		"Copying the file",
+		"report_final.pdf",
+		"File", "25.0%",
+		"Total", "60.0%",
+		"Files: 2 / 5",
+		"[ Cancel ]",
+	} {
+		if !strings.Contains(multiView, want) {
+			t.Errorf("multi-file progress popup missing %q:\n%s", want, multiView)
+		}
+	}
+	for i, ln := range strings.Split(m.View(), "\n") {
+		if vw := visWidth(ln); vw != 80 {
+			t.Errorf("multi-file progress row %d width = %d, want 80", i, vw)
+		}
+	}
+
+	// 3. Delete progress shows Delete title, active entry path, item counter, and no "to" row.
+	m.opLabel = "deleting"
+	m.opSubj = "old_tree"
+	m.opCurSrc = "/tmp/old_tree/sub/stale.log"
+	m.opCurDst = ""
+	m.opDoneN, m.opTotalN = 3, 10
+	m.opFilesDone, m.opFilesTotal = 3, 10
+
+	delView := stripSGR(m.View())
+	for _, want := range []string{"Delete", "Deleting", "/tmp/old_tree/sub/stale.log", "30.0%", "Items: 3 / 10", "[ Cancel ]"} {
+		if !strings.Contains(delView, want) {
+			t.Errorf("delete progress popup missing %q:\n%s", want, delView)
+		}
+	}
+
+	// 4. Clicking [ Cancel ] triggers cancelOp cleanly.
+	cancelled := false
+	m.opCancel = func() { cancelled = true }
+	_, _, hit := m.buildProgressBoxLayout(80)
+	top := (24 - hit.outerH) / 2
+	left := (80 - hit.outerW) / 2
+	m.Update(tea.MouseMsg{
+		X:      left + hit.outerW/2,
+		Y:      top + hit.cancelRow,
+		Action: tea.MouseActionPress,
+		Button: tea.MouseButtonLeft,
+	})
+	if !cancelled {
+		t.Fatal("clicking [ Cancel ] in progress dialog did not invoke opCancel")
+	}
+
+	// 5. Narrow terminal (44x20) still renders with exact row widths.
+	m.Update(tea.WindowSizeMsg{Width: 44, Height: 20})
+	m.opLabel = "copying"
+	m.opFilesDone, m.opFilesTotal = 1, 3
+	m.opDoneN, m.opTotalN = 500, 1000
+	for i, ln := range strings.Split(m.View(), "\n") {
+		if vw := visWidth(ln); vw != 44 {
+			t.Errorf("narrow progress row %d width = %d, want 44", i, vw)
+		}
+	}
+}
+
+func TestFileOpsReportCurrentFileProgress(t *testing.T) {
+	base := t.TempDir()
+	srcDir := filepath.Join(base, "src")
+	dstDir := filepath.Join(base, "dst")
+	if err := os.MkdirAll(filepath.Join(srcDir, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dstDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "a.txt"), []byte("alpha"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "sub", "b.txt"), []byte("beta-bytes"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Copy directory tree reports each source and destination path plus file counts.
+	var snaps []opProgress
+	_, err := copyBetween(context.Background(), hostFS, srcDir, hostFS, filepath.Join(dstDir, "src"), copyOpts{
+		mode: owOverwrite,
+		onProgress: func(p opProgress) error {
+			snaps = append(snaps, p)
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("copyBetween failed: %v", err)
+	}
+	seenA, seenB := false, false
+	for _, s := range snaps {
+		if strings.HasSuffix(s.curSrc, "a.txt") && strings.HasSuffix(s.curDst, "a.txt") {
+			seenA = true
+		}
+		if strings.HasSuffix(s.curSrc, filepath.Join("sub", "b.txt")) && strings.HasSuffix(s.curDst, filepath.Join("sub", "b.txt")) {
+			seenB = true
+		}
+	}
+	if !seenA || !seenB {
+		t.Fatalf("copyBetween progress missed source/dst files (seenA=%v seenB=%v)", seenA, seenB)
+	}
+	last := snaps[len(snaps)-1]
+	if last.filesDone != 2 || last.filesTotal != 2 || last.done != 15 || last.total != 15 {
+		t.Fatalf("final copy snapshot = %+v, want files 2/2 bytes 15/15", last)
+	}
+
+	// Remove directory tree reports every deleted file and dir path with exact item totals.
+	var delSnaps []opProgress
+	if err := removeBetweenWithProgress(context.Background(), hostFS, filepath.Join(dstDir, "src"), func(p opProgress) error {
+		delSnaps = append(delSnaps, p)
+		return nil
+	}); err != nil {
+		t.Fatalf("removeBetweenWithProgress failed: %v", err)
+	}
+	if len(delSnaps) == 0 {
+		t.Fatal("expected progress callbacks from removeBetweenWithProgress")
+	}
+	delLast := delSnaps[len(delSnaps)-1]
+	// Entries: a.txt, sub/b.txt, sub, src -> 4 entries.
+	if delLast.done != 4 || delLast.total != 4 {
+		t.Fatalf("final delete snapshot = %+v, want 4/4", delLast)
+	}
+	sawDeletedFile := false
+	for _, s := range delSnaps {
+		if strings.HasSuffix(s.curSrc, "b.txt") {
+			sawDeletedFile = true
+		}
+	}
+	if !sawDeletedFile {
+		t.Fatalf("delete progress never reported b.txt: %+v", delSnaps)
+	}
+
+	// Archive extraction reports archive member path and destination path.
+	zipPath := filepath.Join(base, "pack.zip")
+	zf, err := os.Create(zipPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw := zip.NewWriter(zf)
+	w1, _ := zw.Create("dir/hello.txt")
+	_, _ = w1.Write([]byte("from-zip"))
+	_ = zw.Close()
+	_ = zf.Close()
+
+	afs, err := openArchive(zipPath)
+	if err != nil {
+		t.Fatalf("openArchive failed: %v", err)
+	}
+	var extSnaps []opProgress
+	_, err = extractArchiveToFS(context.Background(), afs, "dir", hostFS, filepath.Join(dstDir, "out"), copyOpts{
+		mode: owOverwrite,
+		onProgress: func(p opProgress) error {
+			extSnaps = append(extSnaps, p)
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("extractArchiveToFS failed: %v", err)
+	}
+	sawMember := false
+	for _, s := range extSnaps {
+		if s.curSrc == "pack.zip:/dir/hello.txt" && strings.HasSuffix(s.curDst, "hello.txt") {
+			sawMember = true
+		}
+	}
+	if !sawMember {
+		t.Fatalf("extract progress missed archive member path: %+v", extSnaps)
 	}
 }
 

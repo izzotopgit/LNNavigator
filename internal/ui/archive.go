@@ -398,23 +398,31 @@ func (v virtualFileInfo) ModTime() time.Time { return v.e.modTime }
 func (v virtualFileInfo) IsDir() bool        { return v.e.isDir }
 func (v virtualFileInfo) Sys() any           { return nil }
 
-// subtreeTotalSize sums uncompressed file sizes under innerPath.
-func (afs *archiveFS) subtreeTotalSize(innerPath string) int64 {
+// subtreeStats returns the total uncompressed byte size and file/symlink
+// count under innerPath.
+func (afs *archiveFS) subtreeStats(innerPath string) (int64, int) {
 	e, ok := afs.byPath[innerPath]
 	if !ok {
-		return 0
+		return 0, 0
 	}
 	if !e.isDir {
-		return e.size
+		if e.isSymlink {
+			return 0, 1
+		}
+		return e.size, 1
 	}
 	prefix := innerPath + "/"
 	var total int64
+	count := 0
 	for p, item := range afs.byPath {
-		if !item.isDir && !item.isSymlink && strings.HasPrefix(p, prefix) {
-			total += item.size
+		if !item.isDir && strings.HasPrefix(p, prefix) {
+			count++
+			if !item.isSymlink {
+				total += item.size
+			}
 		}
 	}
-	return total
+	return total, count
 }
 
 // extractArchiveEntry extracts innerPath from afs to a local host path dst.
@@ -446,13 +454,16 @@ func extractArchiveToFS(ctx context.Context, afs *archiveFS, innerPath string, d
 		return opStats{}, dstErr
 	}
 
+	totalBytes, totalFiles := afs.subtreeStats(innerPath)
 	c := &copier{
 		srcFS:      hostFS,
 		dstFS:      dstFS,
 		mode:       opts.mode,
 		rep:        opts.rep,
+		onProgress: opts.onProgress,
 		onConflict: opts.onConflict,
-		total:      afs.subtreeTotalSize(innerPath),
+		total:      totalBytes,
+		filesTotal: totalFiles,
 	}
 
 	if rootEntry.isDir {
@@ -493,6 +504,7 @@ func extractManyArchiveToFS(ctx context.Context, afs *archiveFS, innerPaths []st
 	roots := make([]archiveEntry, len(innerPaths))
 	dsts := make([]string, len(innerPaths))
 	var total int64
+	totalFiles := 0
 	for i, inner := range innerPaths {
 		rootEntry, ok := afs.stat(inner)
 		if !ok {
@@ -511,7 +523,9 @@ func extractManyArchiveToFS(ctx context.Context, afs *archiveFS, innerPaths []st
 		}
 		roots[i] = rootEntry
 		dsts[i] = dst
-		total += afs.subtreeTotalSize(inner)
+		b, n := afs.subtreeStats(inner)
+		total += b
+		totalFiles += n
 	}
 
 	if err := dstFS.MkdirAll(dstDir, 0o755); err != nil {
@@ -523,8 +537,10 @@ func extractManyArchiveToFS(ctx context.Context, afs *archiveFS, innerPaths []st
 		dstFS:      dstFS,
 		mode:       opts.mode,
 		rep:        opts.rep,
+		onProgress: opts.onProgress,
 		onConflict: opts.onConflict,
 		total:      total,
+		filesTotal: totalFiles,
 	}
 	for i, rootEntry := range roots {
 		if err := ctx.Err(); err != nil {
@@ -646,8 +662,9 @@ func (c *copier) extractZip(ctx context.Context, afs *archiveFS, root archiveEnt
 				mode:     f.Mode(),
 			}
 		}
+		srcDisplay := filepath.Base(afs.filePath) + ":/" + entry.fullPath
 		if entry.isSymlink {
-			if err := c.extractSymlink(ctx, entry, hostDst, relName); err != nil {
+			if err := c.extractSymlink(ctx, entry, srcDisplay, hostDst, relName); err != nil {
 				return err
 			}
 			continue
@@ -656,7 +673,7 @@ func (c *copier) extractZip(ctx context.Context, afs *archiveFS, root archiveEnt
 		if err != nil {
 			return err
 		}
-		err = c.extractStream(ctx, rc, entry, hostDst, relName)
+		err = c.extractStream(ctx, rc, entry, srcDisplay, hostDst, relName)
 		rc.Close()
 		if err != nil {
 			return err
@@ -721,9 +738,10 @@ func (c *copier) extractTar(ctx context.Context, afs *archiveFS, root archiveEnt
 			modTime:   hdr.ModTime,
 			mode:      hdr.FileInfo().Mode(),
 		}
+		srcDisplay := filepath.Base(afs.filePath) + ":/" + entry.fullPath
 		if entry.isSymlink {
 			entry.mode |= os.ModeSymlink
-			if err := c.extractSymlink(ctx, entry, hostDst, relName); err != nil {
+			if err := c.extractSymlink(ctx, entry, srcDisplay, hostDst, relName); err != nil {
 				return err
 			}
 			continue
@@ -731,15 +749,18 @@ func (c *copier) extractTar(ctx context.Context, afs *archiveFS, root archiveEnt
 		if hdr.Typeflag != tar.TypeReg && hdr.Typeflag != tar.TypeRegA {
 			continue
 		}
-		if err := c.extractStream(ctx, tr, entry, hostDst, relName); err != nil {
+		if err := c.extractStream(ctx, tr, entry, srcDisplay, hostDst, relName); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (c *copier) extractSymlink(ctx context.Context, e archiveEntry, hostDst, relName string) error {
+func (c *copier) extractSymlink(ctx context.Context, e archiveEntry, srcDisplay, hostDst, relName string) error {
 	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := c.beginFile(srcDisplay, displayFSPath(c.dstFS, hostDst), 0); err != nil {
 		return err
 	}
 	if dstInfo, err := c.dstFS.Lstat(hostDst); err == nil {
@@ -750,7 +771,7 @@ func (c *copier) extractSymlink(ctx context.Context, e archiveEntry, hostDst, re
 		switch dec {
 		case decSkip:
 			c.stats.skipped++
-			return nil
+			return c.finishFile()
 		case decAppend:
 			return fmt.Errorf("cannot append symlink: %s", relName)
 		}
@@ -764,13 +785,16 @@ func (c *copier) extractSymlink(ctx context.Context, e archiveEntry, hostDst, re
 		return err
 	}
 	c.stats.copied++
-	return nil
+	return c.finishFile()
 }
 
 // extractStream writes an archive member reader to hostDst, applying
 // full DN overwrite conflict resolution (Write / Skip / Append).
-func (c *copier) extractStream(ctx context.Context, r io.Reader, e archiveEntry, hostDst, relName string) error {
+func (c *copier) extractStream(ctx context.Context, r io.Reader, e archiveEntry, srcDisplay, hostDst, relName string) error {
 	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := c.beginFile(srcDisplay, displayFSPath(c.dstFS, hostDst), e.size); err != nil {
 		return err
 	}
 	srcInfo := virtualFileInfo{e}
@@ -782,13 +806,14 @@ func (c *copier) extractStream(ctx context.Context, r io.Reader, e archiveEntry,
 		switch dec {
 		case decSkip:
 			c.stats.skipped++
+			c.filesDone++
 			return c.report(e.size)
 		case decAppend:
 			if err := c.appendFromReader(ctx, r, hostDst, dstInfo); err != nil {
 				return err
 			}
 			c.stats.appended++
-			return nil
+			return c.finishFile()
 		case decWrite:
 			if dstInfo.Mode()&os.ModeSymlink != 0 {
 				if err := c.dstFS.Remove(hostDst); err != nil {
@@ -836,7 +861,7 @@ func (c *copier) extractStream(ctx context.Context, r io.Reader, e archiveEntry,
 		_ = c.dstFS.Chtimes(hostDst, e.modTime, e.modTime)
 	}
 	c.stats.copied++
-	return nil
+	return c.finishFile()
 }
 
 // appendFromReader appends bytes from r onto existing file dst,

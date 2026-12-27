@@ -715,21 +715,6 @@ func (m *model) openHelpPopup() {
 	}
 }
 
-// progressBar renders a text progress bar of width w.
-func progressBar(done, total int64, w int) string {
-	if total <= 0 || w <= 0 {
-		return ""
-	}
-	filled := int(float64(done) / float64(total) * float64(w))
-	if filled > w {
-		filled = w
-	}
-	if filled < 0 {
-		filled = 0
-	}
-	return strings.Repeat("█", filled) + strings.Repeat("░", w-filled)
-}
-
 // renderButtonsRange renders a slice of classic Turbo Vision / DN
 // bracketed buttons with highlighted yellow hotkey letters.
 // activeIdx is the index (relative to the full p.buttons slice) shown
@@ -1090,36 +1075,252 @@ func (m *model) buildProgressBox(maxScreenW int) ([]string, int) {
 	return box, outerW
 }
 
-func (m *model) buildProgressBoxLayout(maxScreenW int) ([]string, int, dialogHitLayout) {
-	hit := newDialogHitLayout()
-	innerW := 46
-	if maxW := maxScreenW - 6; innerW > maxW {
-		innerW = max(16, maxW)
-	}
-	title := m.opLabel + ": " + m.opSubj
-	barW := innerW - 14
-	if barW < 10 {
-		barW = 10
-	}
-	var lines []string
-	lines = append(lines, "")
-	if m.opTotalN > 0 {
-		pct := float64(m.opDoneN) / float64(m.opTotalN) * 100
-		bar := progressBar(m.opDoneN, m.opTotalN, barW)
-		lines = append(lines, centerVis(fmt.Sprintf("[%s] %5.1f%%", bar, pct), innerW))
-		if m.opLabel == "scanning" {
-			lines = append(lines, centerVis(fmt.Sprintf("%d / %d hosts", m.opDoneN, m.opTotalN), innerW))
-		} else if m.opLabel == "deleting" {
-			lines = append(lines, centerVis(fmt.Sprintf("%d / %d items", m.opDoneN, m.opTotalN), innerW))
-		} else {
-			lines = append(lines, centerVis(fmt.Sprintf("%s / %s", humanSize(m.opDoneN), humanSize(m.opTotalN)), innerW))
+func progressTitleAndVerb(opLabel string) (title, verb string) {
+	switch opLabel {
+	case "copying":
+		return "Copy", "Copying the file"
+	case "moving":
+		return "Move", "Moving the file"
+	case "extracting":
+		return "Extract", "Extracting the file"
+	case "deleting":
+		return "Delete", "Deleting"
+	case "scanning":
+		return "Network Scan", "Scanning"
+	case "connecting":
+		return "SSH Connect", "Connecting to"
+	case "connecting SMB":
+		return "SMB Connect", "Connecting to"
+	case "mounting SMB":
+		return "SMB Mount", "Mounting"
+	default:
+		if opLabel == "" {
+			return "Working", "Working"
 		}
-	} else {
-		lines = append(lines, centerVis("Working…", innerW))
+		return strings.ToUpper(opLabel[:1]) + opLabel[1:], opLabel
+	}
+}
+
+func progressPercent(done, total int64) float64 {
+	if total <= 0 {
+		return 0
+	}
+	pct := float64(done) / float64(total) * 100
+	if pct < 0 {
+		return 0
+	}
+	if pct > 100 {
+		return 100
+	}
+	return pct
+}
+
+func formatElapsed(d time.Duration) string {
+	if d < 0 {
+		d = 0
+	}
+	secs := int64(d / time.Second)
+	h := secs / 3600
+	min := (secs % 3600) / 60
+	sec := secs % 60
+	if h > 0 {
+		return fmt.Sprintf("%d:%02d:%02d", h, min, sec)
+	}
+	return fmt.Sprintf("%02d:%02d", min, sec)
+}
+
+// renderProgressGauge draws a DN-styled colored block bar (█ fill over
+// ░ track) of width barW, restoring normal DialogBase styling afterwards.
+func (m *model) renderProgressGauge(done, total int64, barW int) string {
+	if barW <= 0 {
+		return ""
+	}
+	t := m.theme
+	fill := t.ProgressFill
+	if fill == "" {
+		fill = t.DialogBtnSel
+	}
+	track := t.ProgressTrack
+	if track == "" {
+		track = t.DialogBase
+	}
+	filled := 0
+	if total > 0 {
+		filled = int(float64(done) / float64(total) * float64(barW))
+		if filled > barW {
+			filled = barW
+		}
+		if filled < 0 {
+			filled = 0
+		}
+	}
+	var b strings.Builder
+	b.WriteString("\x1b[22m")
+	if filled > 0 {
+		b.WriteString(fill)
+		b.WriteString(strings.Repeat("█", filled))
+	}
+	if filled < barW {
+		b.WriteString(track)
+		b.WriteString(strings.Repeat("░", barW-filled))
+	}
+	b.WriteString("\x1b[22m")
+	b.WriteString(t.DialogBase)
+	return b.String()
+}
+
+// renderProgressBarRow formats a labeled or unlabeled DN progress bar
+// row ("  File   ████░░░  42.0%  ") fitting exactly within innerW.
+func (m *model) renderProgressBarRow(label string, done, total int64, contentW int) string {
+	normal := "\x1b[22m" + m.theme.DialogBase
+	pct := progressPercent(done, total)
+	pctStr := fmt.Sprintf(" %5.1f%%", pct)
+	labelW := 0
+	prefix := ""
+	if label != "" {
+		labelW = 7
+		prefix = fit(label, labelW)
+	}
+	barW := contentW - labelW - len(pctStr)
+	if barW < 8 {
+		pctStr = fmt.Sprintf(" %3.0f%%", pct)
+		barW = contentW - labelW - len(pctStr)
+	}
+	if barW < 4 {
+		barW = 4
+	}
+	return normal + "  " + prefix + m.renderProgressGauge(done, total, barW) + pctStr + "  "
+}
+
+// formatProgressStatsRow packs left-aligned counters and right-aligned
+// transfer rate / elapsed time into contentW columns.
+func formatProgressStatsRow(leftParts, rightParts []string, contentW int) string {
+	left := strings.Join(leftParts, "   ")
+	right := strings.Join(rightParts, "  ")
+	if right == "" {
+		return fit(left, contentW)
+	}
+	lw := runewidth.StringWidth(left)
+	rw := runewidth.StringWidth(right)
+	if lw+2+rw <= contentW {
+		return left + strings.Repeat(" ", contentW-lw-rw) + right
+	}
+	// If tight, try keeping only the last right-hand stat (elapsed time).
+	if len(rightParts) > 1 {
+		shortRight := rightParts[len(rightParts)-1]
+		srw := runewidth.StringWidth(shortRight)
+		if lw+2+srw <= contentW {
+			return left + strings.Repeat(" ", contentW-lw-srw) + shortRight
+		}
+	}
+	return fit(left, contentW)
+}
+
+func (m *model) buildProgressBoxLayout(maxScreenW int) ([]string, int, dialogHitLayout) {
+	t := m.theme
+	normal := "\x1b[22m" + t.DialogBase
+	ruleStyle := "\x1b[22m" + t.ProgressTrack
+	if t.ProgressTrack == "" {
+		ruleStyle = normal
+	}
+	hit := newDialogHitLayout()
+
+	innerW := 56
+	if maxScreenW >= 96 {
+		innerW = min(64, maxScreenW-16)
+	}
+	if maxW := maxScreenW - 6; innerW > maxW {
+		innerW = max(20, maxW)
+	}
+	contentW := max(12, innerW-4)
+
+	title, verb := progressTitleAndVerb(m.opLabel)
+	isFileTransfer := m.opLabel == "copying" || m.opLabel == "moving" || m.opLabel == "extracting"
+
+	srcText := m.opCurSrc
+	if srcText == "" {
+		srcText = m.opSubj
+	}
+
+	var lines []string
+	lines = append(lines, "") // top breathing room
+	lines = append(lines, normal+"  "+fit(verb, contentW)+"  ")
+	if srcText != "" {
+		lines = append(lines, normal+"  "+t.DialogTitle+fitLeft(srcText, contentW)+normal+"  ")
+	}
+	if isFileTransfer && m.opCurDst != "" {
+		lines = append(lines, normal+"  "+fit("to", contentW)+"  ")
+		lines = append(lines, normal+"  "+fitLeft(m.opCurDst, contentW)+"  ")
 	}
 	lines = append(lines, "")
+
+	hasMultiFiles := isFileTransfer && m.opFilesTotal > 1
+	switch {
+	case hasMultiFiles:
+		lines = append(lines, m.renderProgressBarRow("File", m.opFileDone, m.opFileTotal, contentW))
+		totDone, totTotal := m.opDoneN, m.opTotalN
+		if totTotal <= 0 && m.opFilesTotal > 0 {
+			totDone, totTotal = int64(m.opFilesDone), int64(m.opFilesTotal)
+		}
+		lines = append(lines, m.renderProgressBarRow("Total", totDone, totTotal, contentW))
+	case m.opTotalN > 0:
+		lines = append(lines, m.renderProgressBarRow("", m.opDoneN, m.opTotalN, contentW))
+	default:
+		status := "Working…"
+		if isFileTransfer || m.opLabel == "deleting" {
+			status = "Preparing…"
+		}
+		lines = append(lines, normal+centerVis(status, innerW))
+	}
+
+	// Optional elapsed / speed / counts footer separated by a crisp DN rule.
+	var elapsed time.Duration
+	hasElapsed := false
+	if !m.opStart.IsZero() {
+		elapsed = m.nowTime().Sub(m.opStart)
+		if elapsed < 0 {
+			elapsed = 0
+		}
+		hasElapsed = true
+	}
+
+	var leftStats, rightStats []string
+	if isFileTransfer {
+		if m.opFilesTotal > 1 {
+			leftStats = append(leftStats, fmt.Sprintf("Files: %d / %d", m.opFilesDone, m.opFilesTotal))
+		}
+		if m.opTotalN > 0 {
+			leftStats = append(leftStats, fmt.Sprintf("%s / %s", humanSize(m.opDoneN), humanSize(m.opTotalN)))
+		}
+		if hasElapsed && elapsed >= 200*time.Millisecond && m.opDoneN > 0 {
+			bps := int64(float64(m.opDoneN) / elapsed.Seconds())
+			if bps > 0 {
+				rightStats = append(rightStats, humanSize(bps)+"/s")
+			}
+		}
+	} else if m.opLabel == "deleting" && m.opTotalN > 0 {
+		leftStats = append(leftStats, fmt.Sprintf("Items: %d / %d", m.opDoneN, m.opTotalN))
+	} else if m.opLabel == "scanning" && m.opTotalN > 0 {
+		leftStats = append(leftStats, fmt.Sprintf("Hosts: %d / %d", m.opDoneN, m.opTotalN))
+	}
+	if hasElapsed {
+		rightStats = append(rightStats, formatElapsed(elapsed))
+	}
+	if len(leftStats) > 0 || len(rightStats) > 0 {
+		lines = append(lines, normal+"  "+ruleStyle+strings.Repeat(boxSingleH, contentW)+normal+"  ")
+		lines = append(lines, normal+"  "+formatProgressStatsRow(leftStats, rightStats, contentW)+"  ")
+	}
+
+	lines = append(lines, "")
+	var cancelBtn strings.Builder
+	cancelBtn.WriteString(t.DialogBtnSel)
+	cancelBtn.WriteString("[ ")
+	writeHotkeyLabel(&cancelBtn, "Cancel", 'c', t.DialogBtnSel, t.DialogBtnSelKey)
+	cancelBtn.WriteString(" ]")
+	cancelBtn.WriteString(normal)
 	hit.cancelRow = 1 + len(lines)
-	lines = append(lines, centerVis("Esc: Cancel", innerW), "")
+	lines = append(lines, normal+centerVis(cancelBtn.String(), innerW), "")
+
 	box := m.renderDialogBox(title, lines, innerW, false)
 	hit.innerW = innerW
 	hit.outerW = innerW + 2

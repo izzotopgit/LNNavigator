@@ -105,6 +105,8 @@ type themeColors struct {
 	DialogBtnSelKey colorStyle `json:"dialog_btn_sel_key,omitempty"`
 	DangerBase      colorStyle `json:"danger_base,omitempty"`
 	DangerBorder    colorStyle `json:"danger_border,omitempty"`
+	ProgressFill    colorStyle `json:"progress_fill,omitempty"`
+	ProgressTrack   colorStyle `json:"progress_track,omitempty"`
 	Shadow          colorStyle `json:"shadow,omitempty"`
 
 	ViewerBG      string     `json:"viewer_bg,omitempty"`
@@ -170,6 +172,8 @@ var (
 			DialogBtnSelKey: colorStyle{FG: "226", BG: "37", Bold: boolPtr(true)},
 			DangerBase:      colorStyle{FG: "255", BG: "124", Bold: boolPtr(true)},
 			DangerBorder:    colorStyle{FG: "255", BG: "124", Bold: boolPtr(true)},
+			ProgressFill:    colorStyle{FG: "37", BG: "250"},
+			ProgressTrack:   colorStyle{FG: "243", BG: "250"},
 			Shadow:          colorStyle{FG: "240", BG: "232"},
 
 			ViewerBG:      "237",
@@ -220,6 +224,8 @@ var (
 			DialogBtnSelKey: colorStyle{FG: "226", BG: "37", Bold: boolPtr(true)},
 			DangerBase:      colorStyle{FG: "255", BG: "124", Bold: boolPtr(true)},
 			DangerBorder:    colorStyle{FG: "255", BG: "124", Bold: boolPtr(true)},
+			ProgressFill:    colorStyle{FG: "19", BG: "250"},
+			ProgressTrack:   colorStyle{FG: "243", BG: "250"},
 			Shadow:          colorStyle{FG: "240", BG: "232"},
 
 			ViewerBG:      "18",
@@ -376,6 +382,8 @@ func mergeThemeColors(base, over themeColors) themeColors {
 	out.DialogBtnSelKey = mergeStyle(out.DialogBtnSelKey, over.DialogBtnSelKey)
 	out.DangerBase = mergeStyle(out.DangerBase, over.DangerBase)
 	out.DangerBorder = mergeStyle(out.DangerBorder, over.DangerBorder)
+	out.ProgressFill = mergeStyle(out.ProgressFill, over.ProgressFill)
+	out.ProgressTrack = mergeStyle(out.ProgressTrack, over.ProgressTrack)
 	out.Shadow = mergeStyle(out.Shadow, over.Shadow)
 
 	if strings.TrimSpace(over.ViewerBG) != "" {
@@ -477,6 +485,8 @@ func compileThemeFile(spec themeFile) (Theme, themeFile, error) {
 		{&t.DialogBtnSelKey, "dialog_btn_sel_key", merged.DialogBtnSelKey, "", false, false},
 		{&t.DangerBase, "danger_base", merged.DangerBase, "", false, false},
 		{&t.DangerBorder, "danger_border", merged.DangerBorder, "", false, false},
+		{&t.ProgressFill, "progress_fill", merged.ProgressFill, "", false, false},
+		{&t.ProgressTrack, "progress_track", merged.ProgressTrack, "", false, false},
 		{&t.Shadow, "shadow", merged.Shadow, "", false, false},
 
 		{&t.ViewerBar, "viewer_bar", merged.ViewerBar, "", false, false},

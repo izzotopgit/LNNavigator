@@ -750,7 +750,8 @@ func (m *model) startSSHConnect(req sshConnectRequest) tea.Cmd {
 	m.busy = true
 	m.opLabel = "connecting"
 	m.opSubj = alias
-	m.opDoneN, m.opTotalN = 0, 0
+	m.resetOpProgress()
+	m.opStart = m.nowTime()
 	m.opCh = ch
 	m.opCancel = cancel
 	m.conflictReply = nil
@@ -854,7 +855,7 @@ func (m *model) finishSSHConnect(remote *remoteFS, err error) (tea.Model, tea.Cm
 	m.hostKeyReply = nil
 	m.passwordReply = nil
 	m.opLabel, m.opSubj, m.opSelectAfter = "", "", ""
-	m.opDoneN, m.opTotalN = 0, 0
+	m.resetOpProgress()
 
 	if err != nil {
 		if remote != nil {
