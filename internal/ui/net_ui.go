@@ -85,6 +85,9 @@ func (m *model) smbConfigDirPath() string {
 	if m.smbConfigDir != "" {
 		return m.smbConfigDir
 	}
+	if m.configDir != "" {
+		return m.configDir
+	}
 	return defaultLNNConfigDir()
 }
 

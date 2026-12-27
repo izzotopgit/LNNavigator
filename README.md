@@ -5,9 +5,15 @@ An orthodox file manager for the terminal inspired by DOS Navigator
 
 ## Features
 
-- **Two-panel classic interface** — Classic Gray (default) and Classic Blue themes
-  (`F9`), top menu bar with clock, double-line frames, scrollbars, per-panel
-  footers, and floating Turbo Vision dialogs with drop shadows.
+- **Two-panel classic interface** — Classic Gray (default), Classic Blue, and
+  custom JSON themes (`~/.config/lnn/themes/*.json`, supporting 256-color,
+  `#rrggbb` truecolor, and ANSI names) via `F9 -> Options`, top menu bar with
+  clock, double-line frames, scrollbars, per-panel footers, and floating Turbo
+  Vision dialogs with drop shadows.
+- **Persistent settings** — Save active theme and per-panel view, sort, and
+  `Attr` preferences to `~/.config/lnn/config.json` (`F9 -> Options -> Save
+  settings`), export starter themes (`Export theme...`), or reload custom
+  themes live without restarting.
 - **Panel views & navigation** — Detailed (`Name | Size | Date`), Detailed+Ext,
   and 3-column Brief views (`v`), optional POSIX permissions column (`a`),
   sort modes (`s`), directory history (`[`/`]`), and `Alt+<char>` quick find.
@@ -34,7 +40,7 @@ An orthodox file manager for the terminal inspired by DOS Navigator
 make build        # produces bin/lnn
 make test
 make run
-./bin/lnn [leftDir [rightDir]]
+./bin/lnn [--theme <name>] [--config-dir <dir>] [leftDir [rightDir]]
 ```
 
 ## Keys
@@ -73,6 +79,8 @@ internal/ui/panel.go       panel listing, sorting, history, quick find
 internal/ui/render.go      DN menu bar, dual framed panels, F-key bar
 internal/ui/borders.go     box-drawing glyphs & ANSI/runewidth helpers
 internal/ui/theme.go       Classic Gray & Classic Blue 256-color palettes
+internal/ui/theme_file.go  JSON theme parser, loader, and exporter
+internal/ui/config.go      config.json persistence & startup options
 internal/ui/menu.go        F9 pull-down top menu & cascading submenus
 internal/ui/popup.go       composited Turbo Vision dialogs & drop shadows
 internal/ui/viewer.go      F3 viewer & F4 editor

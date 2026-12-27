@@ -30,6 +30,8 @@ func resolveStartDir(arg, fallback string) string {
 
 func main() {
 	showVersion := flag.Bool("version", false, "print version and exit")
+	themeName := flag.String("theme", "", "theme name to use on startup")
+	configDir := flag.String("config-dir", "", "configuration directory (default: ~/.config/lnn)")
 	flag.Parse()
 
 	if *showVersion {
@@ -52,7 +54,11 @@ func main() {
 		rightDir = resolveStartDir(args[1], leftDir)
 	}
 
-	p := tea.NewProgram(ui.NewModelWithDirs(leftDir, rightDir), tea.WithAltScreen())
+	opts := ui.LaunchOptions{
+		ConfigDir:     *configDir,
+		ThemeOverride: *themeName,
+	}
+	p := tea.NewProgram(ui.NewModelWithOptions(leftDir, rightDir, opts), tea.WithAltScreen())
 	if _, err := p.Run(); err != nil {
 		fmt.Fprintln(os.Stderr, "lnn:", err)
 		os.Exit(1)
