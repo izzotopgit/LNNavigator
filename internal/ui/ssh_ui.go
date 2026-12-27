@@ -502,9 +502,15 @@ func (m *model) commitQuickConnect(p *popup) (tea.Model, tea.Cmd) {
 // dialog box and returns its lines, outer width, and the dialog-relative
 // row indices of the SSH Key and JumpHost dropdown rows.
 func (m *model) buildQuickConnectBox(p *popup, maxScreenW int) ([]string, int, int, int) {
+	box, outerW, keyBoxRow, jumpBoxRow, _ := m.buildQuickConnectBoxLayout(p, maxScreenW)
+	return box, outerW, keyBoxRow, jumpBoxRow
+}
+
+func (m *model) buildQuickConnectBoxLayout(p *popup, maxScreenW int) ([]string, int, int, int, dialogHitLayout) {
 	t := m.theme
 	qc := p.qc
 	base := t.DialogBase
+	hit := newDialogHitLayout()
 
 	maxInner := maxScreenW - 6
 	if maxInner < 24 {
@@ -595,18 +601,22 @@ func (m *model) buildQuickConnectBox(p *popup, maxScreenW int) ([]string, int, i
 
 	var lines []string
 	lines = append(lines, "")
-	lines = append(lines, renderInputRow("Name:", string(qc.name), qc.focus == qcFocusName))
-	lines = append(lines, renderInputRow("Host/IP:", string(qc.host), qc.focus == qcFocusHost))
-	lines = append(lines, renderInputRow("User:", string(qc.user), qc.focus == qcFocusUser))
-	lines = append(lines, renderInputRow("Port:", string(qc.port), qc.focus == qcFocusPort))
-	keyLineIdx := len(lines) // index inside lines (box row = 1 + keyLineIdx)
-	lines = append(lines, keyRow)
-	jumpLineIdx := len(lines)
-	lines = append(lines, jumpRow)
-	lines = append(lines, renderInputRow("Password:", maskedPass, qc.focus == qcFocusPass))
+	addForm := func(focus int, line string) int {
+		row := 1 + len(lines)
+		hit.formRows = append(hit.formRows, formRowHit{boxRow: row, focus: focus})
+		lines = append(lines, line)
+		return row
+	}
+	addForm(qcFocusName, renderInputRow("Name:", string(qc.name), qc.focus == qcFocusName))
+	addForm(qcFocusHost, renderInputRow("Host/IP:", string(qc.host), qc.focus == qcFocusHost))
+	addForm(qcFocusUser, renderInputRow("User:", string(qc.user), qc.focus == qcFocusUser))
+	addForm(qcFocusPort, renderInputRow("Port:", string(qc.port), qc.focus == qcFocusPort))
+	keyBoxRow := addForm(qcFocusKey, keyRow)
+	jumpBoxRow := addForm(qcFocusJump, jumpRow)
+	addForm(qcFocusPass, renderInputRow("Password:", maskedPass, qc.focus == qcFocusPass))
 	lines = append(lines, "")
-	lines = append(lines, "  "+cbRendered)
-	lines = append(lines, "  "+pwRendered)
+	hit.saveRow = addForm(qcFocusSave, "  "+cbRendered)
+	hit.savePassRow = addForm(qcFocusSavePass, "  "+pwRendered)
 	if qc.errMsg != "" {
 		errLine := fit(qc.errMsg, max(1, innerW-4))
 		lines = append(lines, "  "+t.MenuKey+errLine+base+"  ")
@@ -614,13 +624,52 @@ func (m *model) buildQuickConnectBox(p *popup, maxScreenW int) ([]string, int, i
 		lines = append(lines, "")
 	}
 	for _, br := range btnRows {
+		hit.btnRows = append(hit.btnRows, 1+len(lines))
 		lines = append(lines, centerVis(br, innerW))
 	}
 	lines = append(lines, centerVis("Tab: Next   Space: Toggle   Esc: Cancel", innerW))
 	lines = append(lines, "")
 
 	box := m.renderDialogBox(p.title, lines, innerW, false)
-	return box, innerW + 2, 1 + keyLineIdx, 1 + jumpLineIdx
+	hit.innerW = innerW
+	hit.outerW = innerW + 2
+	hit.outerH = len(box)
+	return box, innerW + 2, keyBoxRow, jumpBoxRow, hit
+}
+
+// qcDropdownGeometry returns the exact screen placement and visible slice
+// bounds for an expanded Quick Connect dropdown (SSH Key or JumpHost).
+func qcDropdownGeometry(dlgTop, dlgLeft, dlgOuterW, boxRow, totalItems int, dropOff *int, screenH, w int) (dropTop, dropLeft, dropOuterW, dropInnerW, start, end int) {
+	const labelW = 10
+	const maxVis = 6
+	innerW := dlgOuterW - 2
+	fieldW := innerW - 4 - labelW - 1
+	if fieldW < 10 {
+		fieldW = 10
+	}
+	dropInnerW = fieldW - 2
+	if dropInnerW < 8 {
+		dropInnerW = 8
+	}
+	start = *dropOff
+	if start < 0 {
+		start = 0
+	}
+	end = totalItems
+	if end-start > maxVis {
+		end = start + maxVis
+	}
+	boxH := (end - start) + 2
+	dropOuterW = dropInnerW + 2
+	dropTop = dlgTop + boxRow + 1
+	if dropTop+boxH > screenH-1 {
+		dropTop = max(1, screenH-1-boxH)
+	}
+	dropLeft = dlgLeft + 1 + 2 + labelW + 1 // border + "  " + label + " "
+	if dropLeft+dropOuterW > w {
+		dropLeft = max(0, w-dropOuterW)
+	}
+	return dropTop, dropLeft, dropOuterW, dropInnerW, start, end
 }
 
 // compositeQuickConnectDropdown overlays whichever Quick Connect
@@ -647,24 +696,9 @@ func (m *model) compositeQuickConnectDropdown(screenRows []string, dlgTop, dlgLe
 	}
 	t := m.theme
 
-	const labelW = 10
-	innerW := dlgOuterW - 2
-	fieldW := innerW - 4 - labelW - 1
-	if fieldW < 10 {
-		fieldW = 10
-	}
-	dropInnerW := fieldW - 2
-	if dropInnerW < 8 {
-		dropInnerW = 8
-	}
-
 	const maxVis = 6
 	ensureDropVisible(len(items), dropIdx, dropOff, maxVis)
-	start := *dropOff
-	end := len(items)
-	if end-start > maxVis {
-		end = start + maxVis
-	}
+	dropTop, dropLeft, dropOuterW, dropInnerW, start, end := qcDropdownGeometry(dlgTop, dlgLeft, dlgOuterW, boxRow, len(items), dropOff, len(screenRows), w)
 	hasAbove := start > 0
 	hasBelow := end < len(items)
 
@@ -696,15 +730,6 @@ func (m *model) compositeQuickConnectDropdown(screenRows []string, dlgTop, dlgLe
 	}
 	dropBox = append(dropBox, border+menuBottomLeft+botFill+menuBottomRight+sgrReset)
 
-	dropOuterW := dropInnerW + 2
-	dropTop := dlgTop + boxRow + 1
-	if dropTop+len(dropBox) > len(screenRows)-1 {
-		dropTop = max(1, len(screenRows)-1-len(dropBox))
-	}
-	dropLeft := dlgLeft + 1 + 2 + labelW + 1 // border + "  " + label + " "
-	if dropLeft+dropOuterW > w {
-		dropLeft = max(0, w-dropOuterW)
-	}
 	m.compositeBoxAt(screenRows, dropBox, dropTop, dropLeft, dropOuterW, w)
 }
 

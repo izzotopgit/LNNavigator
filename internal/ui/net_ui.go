@@ -437,9 +437,15 @@ func (m *model) commitSMBQuickConnect(sqc *smbQuickConnectState) (tea.Model, tea
 
 // buildSMBCredsBox renders the Turbo Vision SMB Credentials dialog box.
 func (m *model) buildSMBCredsBox(p *popup, maxScreenW int) ([]string, int) {
+	box, outerW, _ := m.buildSMBCredsBoxLayout(p, maxScreenW)
+	return box, outerW
+}
+
+func (m *model) buildSMBCredsBoxLayout(p *popup, maxScreenW int) ([]string, int, dialogHitLayout) {
 	t := m.theme
 	sc := p.sc
 	base := t.DialogBase
+	hit := newDialogHitLayout()
 
 	maxInner := maxScreenW - 6
 	if maxInner < 24 {
@@ -499,32 +505,49 @@ func (m *model) buildSMBCredsBox(p *popup, maxScreenW int) ([]string, int) {
 	btnRows := m.renderButtonsRows(p, btnFocusIdx, base)
 
 	var lines []string
+	addForm := func(focus int, line string) int {
+		row := 1 + len(lines)
+		hit.formRows = append(hit.formRows, formRowHit{boxRow: row, focus: focus})
+		lines = append(lines, line)
+		return row
+	}
 	lines = append(lines, "")
 	lines = append(lines, "  "+fit("Target: "+target, max(1, innerW-4))+"  ")
 	if sc.info.Reason != "" {
 		lines = append(lines, "  "+t.MenuKey+fit(sc.info.Reason, max(1, innerW-4))+base+"  ")
 	}
 	lines = append(lines, "")
-	lines = append(lines, renderRow("Domain:", string(sc.domain), sc.focus == scFocusDomain))
-	lines = append(lines, renderRow("Username:", string(sc.user), sc.focus == scFocusUser))
-	lines = append(lines, renderRow("Password:", strings.Repeat("•", len(sc.pass)), sc.focus == scFocusPass))
+	addForm(scFocusDomain, renderRow("Domain:", string(sc.domain), sc.focus == scFocusDomain))
+	addForm(scFocusUser, renderRow("Username:", string(sc.user), sc.focus == scFocusUser))
+	addForm(scFocusPass, renderRow("Password:", strings.Repeat("•", len(sc.pass)), sc.focus == scFocusPass))
 	lines = append(lines, "")
-	lines = append(lines, "  "+cbRendered)
+	hit.saveRow = addForm(scFocusSave, "  "+cbRendered)
 	lines = append(lines, "")
 	for _, br := range btnRows {
+		hit.btnRows = append(hit.btnRows, 1+len(lines))
 		lines = append(lines, centerVis(br, innerW))
 	}
 	lines = append(lines, centerVis("Tab: Next   Space: Save   Esc: Cancel", innerW))
 	lines = append(lines, "")
 
-	return m.renderDialogBox(p.title, lines, innerW, false), innerW + 2
+	box := m.renderDialogBox(p.title, lines, innerW, false)
+	hit.innerW = innerW
+	hit.outerW = innerW + 2
+	hit.outerH = len(box)
+	return box, innerW + 2, hit
 }
 
 // buildSMBQuickConnectBox renders the Turbo Vision Quick Connect (SMB) dialog.
 func (m *model) buildSMBQuickConnectBox(p *popup, maxScreenW int) ([]string, int) {
+	box, outerW, _ := m.buildSMBQuickConnectBoxLayout(p, maxScreenW)
+	return box, outerW
+}
+
+func (m *model) buildSMBQuickConnectBoxLayout(p *popup, maxScreenW int) ([]string, int, dialogHitLayout) {
 	t := m.theme
 	sqc := p.sqc
 	base := t.DialogBase
+	hit := newDialogHitLayout()
 
 	maxInner := maxScreenW - 6
 	if maxInner < 24 {
@@ -576,27 +599,38 @@ func (m *model) buildSMBQuickConnectBox(p *popup, maxScreenW int) ([]string, int
 	btnRows := m.renderButtonsRows(p, btnFocusIdx, base)
 
 	var lines []string
+	addForm := func(focus int, line string) int {
+		row := 1 + len(lines)
+		hit.formRows = append(hit.formRows, formRowHit{boxRow: row, focus: focus})
+		lines = append(lines, line)
+		return row
+	}
 	lines = append(lines, "")
-	lines = append(lines, renderRow("Name:", string(sqc.name), sqc.focus == sqcFocusName))
-	lines = append(lines, renderRow("Host/IP:", string(sqc.host), sqc.focus == sqcFocusHost))
-	lines = append(lines, renderRow("Share:", string(sqc.share), sqc.focus == sqcFocusShare))
-	lines = append(lines, renderRow("Domain:", string(sqc.domain), sqc.focus == sqcFocusDomain))
-	lines = append(lines, renderRow("Username:", string(sqc.user), sqc.focus == sqcFocusUser))
-	lines = append(lines, renderRow("Password:", strings.Repeat("•", len(sqc.pass)), sqc.focus == sqcFocusPass))
+	addForm(sqcFocusName, renderRow("Name:", string(sqc.name), sqc.focus == sqcFocusName))
+	addForm(sqcFocusHost, renderRow("Host/IP:", string(sqc.host), sqc.focus == sqcFocusHost))
+	addForm(sqcFocusShare, renderRow("Share:", string(sqc.share), sqc.focus == sqcFocusShare))
+	addForm(sqcFocusDomain, renderRow("Domain:", string(sqc.domain), sqc.focus == sqcFocusDomain))
+	addForm(sqcFocusUser, renderRow("Username:", string(sqc.user), sqc.focus == sqcFocusUser))
+	addForm(sqcFocusPass, renderRow("Password:", strings.Repeat("•", len(sqc.pass)), sqc.focus == sqcFocusPass))
 	lines = append(lines, "")
-	lines = append(lines, "  "+cbRendered)
+	hit.saveRow = addForm(sqcFocusSave, "  "+cbRendered)
 	if sqc.errMsg != "" {
 		lines = append(lines, "  "+t.MenuKey+fit(sqc.errMsg, max(1, innerW-4))+base+"  ")
 	} else {
 		lines = append(lines, "")
 	}
 	for _, br := range btnRows {
+		hit.btnRows = append(hit.btnRows, 1+len(lines))
 		lines = append(lines, centerVis(br, innerW))
 	}
 	lines = append(lines, centerVis("Tab: Next   Space: Save   Esc: Cancel", innerW))
 	lines = append(lines, "")
 
-	return m.renderDialogBox(p.title, lines, innerW, false), innerW + 2
+	box := m.renderDialogBox(p.title, lines, innerW, false)
+	hit.innerW = innerW
+	hit.outerW = innerW + 2
+	hit.outerH = len(box)
+	return box, innerW + 2, hit
 }
 
 // startNetDiscover launches passive or active /24 LAN discovery in a

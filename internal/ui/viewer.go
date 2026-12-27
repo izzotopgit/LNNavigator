@@ -45,6 +45,16 @@ func (v *viewer) baseName() string {
 	return filepath.Base(v.path)
 }
 
+func (v *viewer) saveConfirmPopup() *popup {
+	return &popup{
+		kind:    popButtons,
+		title:   "Save Changes",
+		body:    []string{fmt.Sprintf("Save changes to %q?", v.baseName())},
+		buttons: []string{"Yes", "No", "Cancel"},
+		sel:     v.confirmSel,
+	}
+}
+
 func (v *viewer) titlePath() string {
 	if v.displayPath != "" {
 		return v.displayPath
@@ -712,13 +722,7 @@ func (m *model) viewerView(w, h int) string {
 
 	// Composite the 3-way Save Changes DN dialog over the editor.
 	if v.confirm {
-		savePop := &popup{
-			kind:    popButtons,
-			title:   "Save Changes",
-			body:    []string{fmt.Sprintf("Save changes to %q?", v.baseName())},
-			buttons: []string{"Yes", "No", "Cancel"},
-			sel:     v.confirmSel,
-		}
+		savePop := v.saveConfirmPopup()
 		box, outerW := m.buildDialogPopup(savePop, w)
 		m.compositeBox(rows, box, outerW, w)
 	}
