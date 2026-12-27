@@ -60,6 +60,11 @@ type model struct {
 	ftpCreds     smbCredStore
 	ftpDial      ftpDialFunc
 
+	// S3 configuration and dialer (injectable for tests)
+	s3ConfigDir string
+	s3Creds     smbCredStore
+	s3Dial      s3DialFunc
+
 	// Cloud (rclone) hooks (injectable for tests)
 	cloudLookPath   cloudLookPathFunc
 	cloudList       cloudListFunc
@@ -89,6 +94,7 @@ type model struct {
 	passwordReply    chan sshPasswordReply // non-nil while SSH dial is paused on Password dialog
 	smbCredsReply    chan smbCredsReply    // non-nil while SMB dial is paused on SMB Credentials dialog
 	ftpCredsReply    chan ftpCredsReply    // non-nil while FTP dial is paused on FTP Credentials dialog
+	s3CredsReply     chan s3CredsReply     // non-nil while S3 dial is paused on S3 Credentials dialog
 
 	// modal popup state (DN-style floating dialogs); nil = none open.
 	pop       *popup
@@ -291,6 +297,17 @@ func (m *model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case ftpConnectDoneMsg:
 		return m.finishFTPConnect(msg.ftp, msg.err)
+
+	case s3CredsPromptMsg:
+		if m.busy {
+			m.s3CredsReply = msg.reply
+			m.openS3CredsPopup(msg.info)
+			return m, nil
+		}
+		return m, nil
+
+	case s3ConnectDoneMsg:
+		return m.finishS3Connect(msg.s3, msg.err)
 
 	case cloudConnectDoneMsg:
 		return m.finishCloudConnect(msg.remote, msg.err)

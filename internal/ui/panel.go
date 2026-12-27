@@ -36,6 +36,7 @@ type panelLoc struct {
 	smb       *smbClient
 	smbShare  string
 	ftp       *ftpFS
+	s3        *s3FS
 	netBrowse bool
 	archFile  string
 	archDir   string
@@ -50,6 +51,7 @@ type panel struct {
 	remote      *remoteFS  // non-nil when connected to a remote SSH/SFTP host
 	smb         *smbClient // non-nil when connected to an SMB host or mounted share
 	ftp         *ftpFS     // non-nil when connected to an FTP/FTPS server
+	s3          *s3FS      // non-nil when connected to an S3 endpoint/bucket
 	netBrowse   bool       // true when browsing discovered LAN hosts (net://local)
 	netHosts    []netHost  // discovered LAN hosts backing net://local
 	netScanMode string     // "passive" or "active /24"
@@ -94,6 +96,11 @@ func (p *panel) isFTP() bool {
 	return p.ftp != nil
 }
 
+// isS3 reports whether the panel is connected to an S3 endpoint.
+func (p *panel) isS3() bool {
+	return p.s3 != nil
+}
+
 // isSMBShares reports whether the panel is listing shares on an SMB host
 // (smb://host, before entering a specific share).
 func (p *panel) isSMBShares() bool {
@@ -107,9 +114,9 @@ func (p *panel) isVirtualBrowser() bool {
 }
 
 // isRemote reports whether the panel is currently backed by a remote
-// file-browsing session (SFTP, FTP/FTPS, or mounted SMB share).
+// file-browsing session (SFTP, FTP/FTPS, S3, Cloud, or mounted SMB share).
 func (p *panel) isRemote() bool {
-	return p.remote != nil || p.ftp != nil || (p.smb != nil && p.smb.currentShareName() != "")
+	return p.remote != nil || p.ftp != nil || p.s3 != nil || (p.smb != nil && p.smb.currentShareName() != "")
 }
 
 // remotePrefix returns the protocol://host[/share] header prefix for
@@ -121,19 +128,25 @@ func (p *panel) remotePrefix() string {
 	if p.ftp != nil {
 		return p.ftp.displayPrefix()
 	}
+	if p.s3 != nil {
+		return p.s3.displayPrefix()
+	}
 	if p.smb != nil {
 		return p.smb.displayPrefix()
 	}
 	return ""
 }
 
-// fs returns the active fileSystem for this panel (SFTP, FTP, mounted SMB, or host OS).
+// fs returns the active fileSystem for this panel (SFTP, FTP, S3, mounted SMB, or host OS).
 func (p *panel) fs() fileSystem {
 	if p.remote != nil {
 		return p.remote
 	}
 	if p.ftp != nil {
 		return p.ftp
+	}
+	if p.s3 != nil {
+		return p.s3
 	}
 	if p.smb != nil && p.smb.currentShareName() != "" {
 		return p.smb
@@ -151,6 +164,9 @@ func (p *panel) currentLoc() panelLoc {
 	if p.ftp != nil {
 		return panelLoc{path: p.path, ftp: p.ftp}
 	}
+	if p.s3 != nil {
+		return panelLoc{path: p.path, s3: p.s3}
+	}
 	if p.archive != nil {
 		return panelLoc{path: p.path, archFile: p.archive.filePath, archDir: p.archDir}
 	}
@@ -159,7 +175,7 @@ func (p *panel) currentLoc() panelLoc {
 
 // displayPath returns the panel's visible path (host directory,
 // "net://local", "smb://host[/share]:/path", "sftp://alias:/dir",
-// "ftp[s]://alias:/dir", or "/path/to/archive.zip:/sub/dir").
+// "ftp[s]://alias:/dir", "s3://alias:/dir", or "/path/to/archive.zip:/sub/dir").
 func (p *panel) displayPath() string {
 	if p.netBrowse {
 		return "net://local"
@@ -169,6 +185,9 @@ func (p *panel) displayPath() string {
 	}
 	if p.ftp != nil {
 		return p.ftp.displayPrefix() + ":" + p.path
+	}
+	if p.s3 != nil {
+		return p.s3.displayPrefix() + ":" + p.path
 	}
 	if p.remote != nil {
 		return p.remote.displayPrefix() + ":" + p.path
@@ -386,6 +405,40 @@ func (p *panel) reloadSelect(targetName string, keepIdx bool) {
 				size:      info.Size(),
 				modTime:   info.ModTime(),
 				mode:      info.Mode(),
+			}
+			if e.isDir {
+				p.totalDirs++
+			} else {
+				p.totalFiles++
+				p.totalBytes += e.size
+			}
+			p.entries = append(p.entries, e)
+		}
+	} else if p.s3 != nil {
+		hasParent := p.s3.Dir(p.path) != p.path
+		if hasParent {
+			p.entries = append(p.entries, entry{
+				name:     "..",
+				isDir:    true,
+				isParent: true,
+			})
+		}
+		items, err := p.s3.ReadDir(p.path)
+		if err != nil {
+			p.lastErr = err
+			p.entries = append(p.entries, entry{name: "error: " + err.Error()})
+			p.cursor = 0
+			p.offset = 0
+			p.measureColumns()
+			return
+		}
+		for _, info := range items {
+			e := entry{
+				name:    info.Name(),
+				isDir:   info.IsDir(),
+				size:    info.Size(),
+				modTime: info.ModTime(),
+				mode:    info.Mode(),
 			}
 			if e.isDir {
 				p.totalDirs++
@@ -979,6 +1032,26 @@ func (p *panel) chdir(height int) (string, error) {
 		p.pushHistory(p.currentLoc())
 		return p.displayPath(), nil
 	}
+	if p.s3 != nil {
+		if !e.isDir {
+			if isArchivePath(e.name) {
+				return "", errors.New("copy archive locally with F5 to browse")
+			}
+			return "", nil
+		}
+		target := p.s3.Join(p.path, e.name)
+		prevPath := p.path
+		p.path = p.s3.Clean(target)
+		p.reloadFresh()
+		if p.lastErr != nil {
+			readErr := p.lastErr
+			p.path = prevPath
+			p.reloadSelect(e.name, false)
+			return "", readErr
+		}
+		p.pushHistory(p.currentLoc())
+		return p.displayPath(), nil
+	}
 	if p.remote != nil {
 		if !e.isDir {
 			if isArchivePath(e.name) {
@@ -1105,6 +1178,18 @@ func (p *panel) chdirUp(height int) {
 		p.ensureVisible(height)
 		return
 	}
+	if p.s3 != nil {
+		parent := p.s3.Dir(p.path)
+		if parent == p.path {
+			return // already at S3 root "/"
+		}
+		exited := p.s3.Base(p.path)
+		p.path = parent
+		p.pushHistory(p.currentLoc())
+		p.reloadSelect(exited, false)
+		p.ensureVisible(height)
+		return
+	}
 	if p.remote != nil {
 		parent := p.remote.Dir(p.path)
 		if parent == p.path {
@@ -1221,6 +1306,7 @@ func (p *panel) applyHistoryLoc(loc panelLoc) bool {
 		p.remote = nil
 		p.smb = nil
 		p.ftp = nil
+		p.s3 = nil
 		p.archive = nil
 		p.archDir = ""
 		p.reloadFresh()
@@ -1230,6 +1316,7 @@ func (p *panel) applyHistoryLoc(loc panelLoc) bool {
 		p.netBrowse = false
 		p.remote = nil
 		p.ftp = nil
+		p.s3 = nil
 		p.archive = nil
 		p.archDir = ""
 		p.smb = loc.smb
@@ -1249,7 +1336,20 @@ func (p *panel) applyHistoryLoc(loc panelLoc) bool {
 		p.netBrowse = false
 		p.smb = nil
 		p.remote = nil
+		p.s3 = nil
 		p.ftp = loc.ftp
+		p.archive = nil
+		p.archDir = ""
+		p.path = loc.path
+		p.reloadFresh()
+		return true
+	}
+	if loc.s3 != nil {
+		p.netBrowse = false
+		p.smb = nil
+		p.remote = nil
+		p.ftp = nil
+		p.s3 = loc.s3
 		p.archive = nil
 		p.archDir = ""
 		p.path = loc.path
@@ -1260,6 +1360,7 @@ func (p *panel) applyHistoryLoc(loc panelLoc) bool {
 		p.netBrowse = false
 		p.smb = nil
 		p.ftp = nil
+		p.s3 = nil
 		p.remote = loc.remote
 		p.archive = nil
 		p.archDir = ""
@@ -1279,6 +1380,7 @@ func (p *panel) applyHistoryLoc(loc panelLoc) bool {
 		p.netBrowse = false
 		p.smb = nil
 		p.ftp = nil
+		p.s3 = nil
 		p.remote = nil
 		p.path = filepath.Dir(loc.archFile)
 		p.archive = afs
@@ -1289,6 +1391,7 @@ func (p *panel) applyHistoryLoc(loc panelLoc) bool {
 	p.netBrowse = false
 	p.smb = nil
 	p.ftp = nil
+	p.s3 = nil
 	p.remote = nil
 	p.archive = nil
 	p.archDir = ""

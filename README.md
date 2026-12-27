@@ -44,6 +44,12 @@ An orthodox file manager for the terminal inspired by DOS Navigator
   supporting anonymous and authenticated logins, passive `EPSV`/`PASV`,
   `MLSD`/`LIST` parsing, bookmarks in `~/.config/lnn/ftp.json`, and OS keyring
   credential storage.
+- **Native S3 panels** — Pure-Go S3-compatible object storage client
+  (`F9 -> Connections -> S3`) supporting AWS S3, MinIO, Cloudflare R2,
+  Backblaze B2, and Ceph with AWS SigV4 signing, path-style and
+  virtual-hosted-style URLs, bucket listing or pinned-bucket mode, multipart
+  uploads, server-side rename/copy, bookmarks in `~/.config/lnn/s3.json`, and
+  OS keyring secret storage.
 - **Cloud storage via rclone** — Browse, view, edit, search, and transfer files
   on Google Drive, iCloud Drive, Dropbox, OneDrive, S3, and 70+ other cloud
   backends (`F9 -> Connections -> Cloud (rclone)`) over `rclone serve sftp
@@ -124,6 +130,9 @@ internal/ui/ssh_ui.go      SSH Quick Connect, host-key & password dialogs
 internal/ui/ftpconfig.go   FTP/FTPS bookmarks & OS keyring credential store
 internal/ui/ftpfs.go       pure-Go FTP/FTPS client & fileSystem VFS
 internal/ui/ftp_ui.go      FTP Quick Connect & interactive credentials dialogs
+internal/ui/s3config.go    S3 profiles & OS keyring secret storage
+internal/ui/s3fs.go        pure-Go S3 SigV4 client & fileSystem VFS
+internal/ui/s3_ui.go       S3 Quick Connect & interactive credentials dialogs
 internal/ui/cloud.go       rclone SFTP-stdio cloud bridge & remote parser
 internal/ui/cloud_ui.go    Connections -> Cloud menu, setup guide, rclone config runner
 internal/ui/ftp_ui.go      FTP Quick Connect & Credentials dialogs

@@ -692,15 +692,17 @@ func (m *model) finishNetDiscover(hosts []netHost, active bool, err error) (tea.
 	}
 
 	p := m.panels[m.active]
-	if !p.netBrowse && p.remote == nil && p.smb == nil && p.ftp == nil {
+	if !p.netBrowse && p.remote == nil && p.smb == nil && p.ftp == nil && p.s3 == nil {
 		p.localPath = p.path
 	}
 	oldRemote := p.remote
 	oldSMB := p.smb
 	oldFTP := p.ftp
+	oldS3 := p.s3
 	p.remote = nil
 	p.smb = nil
 	p.ftp = nil
+	p.s3 = nil
 	p.archive = nil
 	p.archDir = ""
 	p.netBrowse = true
@@ -718,6 +720,7 @@ func (m *model) finishNetDiscover(hosts []netHost, active bool, err error) (tea.
 	m.closeUnusedRemote(oldRemote)
 	m.closeUnusedSMB(oldSMB)
 	m.closeUnusedFTP(oldFTP)
+	m.closeUnusedS3(oldS3)
 
 	smbCount := 0
 	for _, h := range hosts {
@@ -821,14 +824,16 @@ func (m *model) finishSMBConnect(cli *smbClient, err error) (tea.Model, tea.Cmd)
 	}
 
 	p := m.panels[m.active]
-	if !p.netBrowse && p.remote == nil && p.smb == nil && p.ftp == nil {
+	if !p.netBrowse && p.remote == nil && p.smb == nil && p.ftp == nil && p.s3 == nil {
 		p.localPath = p.path
 	}
 	oldRemote := p.remote
 	oldSMB := p.smb
 	oldFTP := p.ftp
+	oldS3 := p.s3
 	p.remote = nil
 	p.ftp = nil
+	p.s3 = nil
 	p.archive = nil
 	p.archDir = ""
 	p.netBrowse = false
@@ -855,6 +860,9 @@ func (m *model) finishSMBConnect(cli *smbClient, err error) (tea.Model, tea.Cmd)
 		if oldFTP != nil {
 			m.closeUnusedFTP(oldFTP)
 		}
+		if oldS3 != nil {
+			m.closeUnusedS3(oldS3)
+		}
 		m.message = "smb: " + readErr.Error()
 		m.openErrorPopup("SMB Share Error", fmt.Sprintf("Cannot read share %q on %s:\n%s", failedShare, cli.alias, readErr.Error()))
 		return m, nil
@@ -869,6 +877,9 @@ func (m *model) finishSMBConnect(cli *smbClient, err error) (tea.Model, tea.Cmd)
 	}
 	if oldFTP != nil {
 		m.closeUnusedFTP(oldFTP)
+	}
+	if oldS3 != nil {
+		m.closeUnusedS3(oldS3)
 	}
 
 	if cli.saveWarn != "" {
@@ -1017,6 +1028,7 @@ func (m *model) clearBusyState() {
 	m.passwordReply = nil
 	m.smbCredsReply = nil
 	m.ftpCredsReply = nil
+	m.s3CredsReply = nil
 	m.opLabel, m.opSubj, m.opSelectAfter = "", "", ""
 	m.resetOpProgress()
 }
