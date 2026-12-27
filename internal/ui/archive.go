@@ -2,7 +2,7 @@ package ui
 
 import (
 	"archive/tar"
-	"archive/zip"
+	"bytes"
 	"compress/bzip2"
 	"compress/gzip"
 	"context"
@@ -16,6 +16,10 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/bodgit/sevenzip"
+	"github.com/nwaples/rardecode/v2"
+	yzip "github.com/yeka/zip"
 )
 
 const (
@@ -24,7 +28,17 @@ const (
 	archiveProgressStep = 64 << 10
 )
 
-// archiveKind identifies a supported stdlib archive container format.
+var (
+	errArchivePasswordRequired = errors.New("archive is password-protected")
+	errArchiveWrongPassword    = errors.New("incorrect archive password")
+)
+
+// archivePasswordPrompter asks the user interactively for an archive
+// password when opening encrypted headers or reading encrypted members.
+// wrongPass is true on retries after an incorrect password.
+type archivePasswordPrompter func(ctx context.Context, archiveName string, wrongPass bool) (string, error)
+
+// archiveKind identifies a supported browsable archive container format.
 type archiveKind int
 
 const (
@@ -33,6 +47,8 @@ const (
 	archTar
 	archTarGz
 	archTarBz2
+	arch7z
+	archRar
 )
 
 // detectArchiveKind inspects a filename's extension (case-insensitive)
@@ -48,6 +64,10 @@ func detectArchiveKind(name string) archiveKind {
 		return archZip
 	case strings.HasSuffix(low, ".tar"):
 		return archTar
+	case strings.HasSuffix(low, ".7z"), strings.HasSuffix(low, ".7z.001"):
+		return arch7z
+	case strings.HasSuffix(low, ".rar"):
+		return archRar
 	default:
 		return archNone
 	}
@@ -56,6 +76,35 @@ func detectArchiveKind(name string) archiveKind {
 // isArchivePath reports whether name has a supported browsable archive extension.
 func isArchivePath(name string) bool {
 	return detectArchiveKind(name) != archNone
+}
+
+// isMultiVolumeArchiveName reports whether name looks like a split
+// multi-volume archive (.7z.001 or .partN.rar) that requires sibling
+// volume files alongside it on disk.
+func isMultiVolumeArchiveName(name string) bool {
+	low := strings.ToLower(name)
+	if strings.HasSuffix(low, ".7z.001") {
+		return true
+	}
+	if strings.HasSuffix(low, ".rar") {
+		stem := strings.TrimSuffix(low, ".rar")
+		if idx := strings.LastIndex(stem, ".part"); idx > 0 {
+			digits := stem[idx+len(".part"):]
+			if len(digits) > 0 {
+				allDigits := true
+				for i := 0; i < len(digits); i++ {
+					if digits[i] < '0' || digits[i] > '9' {
+						allDigits = false
+						break
+					}
+				}
+				if allDigits {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // archiveExtSuffix returns the normalized extension suffix for name so
@@ -70,6 +119,10 @@ func archiveExtSuffix(name string) string {
 		return ".zip"
 	case archTar:
 		return ".tar"
+	case arch7z:
+		return ".7z"
+	case archRar:
+		return ".rar"
 	default:
 		return ""
 	}
@@ -81,6 +134,7 @@ type archiveEntry struct {
 	name      string // base name, e.g. "file.txt"
 	isDir     bool
 	isSymlink bool
+	encrypted bool
 	linkName  string
 	size      int64
 	modTime   time.Time
@@ -88,9 +142,9 @@ type archiveEntry struct {
 }
 
 // archiveFS holds the indexed virtual directory tree of an archive file
-// (.zip, .tar, .tar.gz/.tgz, .tar.bz2/.tbz2). For remote archives,
-// filePath points to a temporary local cache file owned by this
-// archiveFS and removed on Close(). It is TUI-free so it can be
+// (.zip, .tar, .tar.gz/.tgz, .tar.bz2/.tbz2, .7z, .rar). For remote
+// archives, filePath points to a temporary local cache file owned by
+// this archiveFS and removed on Close(). It is TUI-free so it can be
 // unit-tested independently of Bubble Tea.
 type archiveFS struct {
 	filePath    string
@@ -101,6 +155,99 @@ type archiveFS struct {
 	dirs        map[string][]archiveEntry // innerDir ("" = root) -> direct children
 	byPath      map[string]archiveEntry   // fullPath -> metadata
 	closeOnce   sync.Once
+
+	passMu      sync.RWMutex
+	password    string // session-only password for encrypted entries (never persisted)
+	hasPassword bool
+}
+
+func (afs *archiveFS) getPassword() (string, bool) {
+	afs.passMu.RLock()
+	defer afs.passMu.RUnlock()
+	return afs.password, afs.hasPassword
+}
+
+func (afs *archiveFS) setPassword(pw string) {
+	afs.passMu.Lock()
+	afs.password = pw
+	afs.hasPassword = true
+	afs.passMu.Unlock()
+}
+
+func isArchivePasswordError(err error) bool {
+	return errors.Is(err, errArchivePasswordRequired) || errors.Is(err, errArchiveWrongPassword)
+}
+
+func isZipPasswordErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, yzip.ErrPassword) || errors.Is(err, yzip.ErrDecryption) ||
+		errors.Is(err, yzip.ErrChecksum) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "flate: corrupt input") ||
+		strings.Contains(msg, "invalid password") ||
+		strings.Contains(msg, "decryption")
+}
+
+func classifySevenZipErr(err error, hasPass bool) error {
+	if err == nil {
+		return nil
+	}
+	var rePtr *sevenzip.ReadError
+	var reVal sevenzip.ReadError
+	encrypted := (errors.As(err, &rePtr) && rePtr != nil && rePtr.Encrypted) ||
+		(errors.As(err, &reVal) && reVal.Encrypted)
+	if !encrypted && hasPass && strings.Contains(strings.ToLower(err.Error()), "checksum") {
+		encrypted = true
+	}
+	if !encrypted {
+		return err
+	}
+	if !hasPass {
+		return errArchivePasswordRequired
+	}
+	return errArchiveWrongPassword
+}
+
+func classifyRarErr(err error, hasPass, entryEncrypted bool) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, rardecode.ErrArchiveEncrypted) || errors.Is(err, rardecode.ErrArchivedFileEncrypted) {
+		if hasPass {
+			return errArchiveWrongPassword
+		}
+		return errArchivePasswordRequired
+	}
+	if errors.Is(err, rardecode.ErrBadPassword) {
+		return errArchiveWrongPassword
+	}
+	if entryEncrypted {
+		if !hasPass {
+			return errArchivePasswordRequired
+		}
+		// RAR4 wrong passwords often surface as corrupt/checksum decode errors.
+		return errArchiveWrongPassword
+	}
+	return err
+}
+
+// probeEncryptedReader reads a small prefix from r before creating a
+// destination file so wrong passwords fail cleanly without clobbering
+// existing destination files.
+func probeEncryptedReader(r io.Reader) (io.Reader, error) {
+	var buf [512]byte
+	n, err := r.Read(buf[:])
+	if err != nil && !errors.Is(err, io.EOF) {
+		return nil, err
+	}
+	if errors.Is(err, io.EOF) {
+		return bytes.NewReader(buf[:n]), nil
+	}
+	return io.MultiReader(bytes.NewReader(buf[:n]), r), nil
 }
 
 // displayPath returns the visible path for innerDir inside this archive
@@ -236,11 +383,18 @@ func openArchive(filePath string) (*archiveFS, error) {
 // openArchiveContext parses a local archive's directory index into memory
 // with context cancellation and optional progress reporting.
 func openArchiveContext(ctx context.Context, filePath string, onProgress progressFunc) (*archiveFS, error) {
-	clean := filepath.Clean(filePath)
-	return openLocalArchiveWithDisplay(ctx, clean, clean, filepath.Base(clean), onProgress)
+	return openArchiveInteractive(ctx, filePath, onProgress, nil)
 }
 
-func openLocalArchiveWithDisplay(ctx context.Context, filePath, displayRoot, archiveName string, onProgress progressFunc) (*archiveFS, error) {
+// openArchiveInteractive parses a local archive with context
+// cancellation, optional progress reporting, and an optional
+// interactive password prompter for encrypted-header archives.
+func openArchiveInteractive(ctx context.Context, filePath string, onProgress progressFunc, askPass archivePasswordPrompter) (*archiveFS, error) {
+	clean := filepath.Clean(filePath)
+	return openLocalArchiveWithDisplay(ctx, clean, clean, filepath.Base(clean), onProgress, askPass)
+}
+
+func openLocalArchiveWithDisplay(ctx context.Context, filePath, displayRoot, archiveName string, onProgress progressFunc, askPass archivePasswordPrompter) (*archiveFS, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -260,13 +414,32 @@ func openLocalArchiveWithDisplay(ctx context.Context, filePath, displayRoot, arc
 		byPath:      make(map[string]archiveEntry),
 	}
 
-	var err error
-	if kind == archZip {
-		err = afs.indexZip(ctx)
-	} else {
-		err = afs.indexTar(ctx, onProgress)
-	}
-	if err != nil {
+	for {
+		afs.dirs = make(map[string][]archiveEntry)
+		afs.byPath = make(map[string]archiveEntry)
+
+		var err error
+		switch kind {
+		case archZip:
+			err = afs.indexZip(ctx)
+		case arch7z:
+			err = afs.index7z(ctx)
+		case archRar:
+			err = afs.indexRar(ctx)
+		default:
+			err = afs.indexTar(ctx, onProgress)
+		}
+		if err == nil {
+			break
+		}
+		if isArchivePasswordError(err) && askPass != nil {
+			pw, perr := askPass(ctx, archiveName, errors.Is(err, errArchiveWrongPassword))
+			if perr != nil {
+				return nil, perr
+			}
+			afs.setPassword(pw)
+			continue
+		}
 		return nil, err
 	}
 	afs.rebuildDirs()
@@ -278,6 +451,13 @@ func openLocalArchiveWithDisplay(ctx context.Context, filePath, displayRoot, arc
 // cancellation immediately, then indexes it into an archiveFS whose
 // Close() deletes the temporary file.
 func openRemoteArchive(ctx context.Context, fsys fileSystem, remotePath, displayRoot string, knownSize int64, onProgress progressFunc) (*archiveFS, error) {
+	return openRemoteArchiveInteractive(ctx, fsys, remotePath, displayRoot, knownSize, onProgress, nil)
+}
+
+// openRemoteArchiveInteractive is openRemoteArchive with an optional
+// interactive password prompter for encrypted-header archives (prompting
+// after download so wrong passwords never re-download the archive).
+func openRemoteArchiveInteractive(ctx context.Context, fsys fileSystem, remotePath, displayRoot string, knownSize int64, onProgress progressFunc, askPass archivePasswordPrompter) (*archiveFS, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -285,8 +465,12 @@ func openRemoteArchive(ctx context.Context, fsys fileSystem, remotePath, display
 		return nil, errors.New("remote filesystem is nil")
 	}
 	baseName := fsys.Base(remotePath)
-	if detectArchiveKind(baseName) == archNone {
+	kind := detectArchiveKind(baseName)
+	if kind == archNone {
 		return nil, fmt.Errorf("unsupported archive format: %s", baseName)
+	}
+	if isMultiVolumeArchiveName(baseName) {
+		return nil, errors.New("multi-volume remote archives require copying all parts locally with F5")
 	}
 	if displayRoot == "" {
 		displayRoot = displayFSPath(fsys, remotePath)
@@ -368,7 +552,8 @@ func openRemoteArchive(ctx context.Context, fsys fileSystem, remotePath, display
 	tmpClosed = true
 
 	var indexProg progressFunc
-	if onProgress != nil && detectArchiveKind(baseName) != archZip {
+	isTarKind := kind == archTar || kind == archTarGz || kind == archTarBz2
+	if onProgress != nil && isTarKind {
 		indexProg = func(pr opProgress) error {
 			pr.label = "opening"
 			return onProgress(pr)
@@ -386,7 +571,7 @@ func openRemoteArchive(ctx context.Context, fsys fileSystem, remotePath, display
 		}
 	}
 
-	afs, err := openLocalArchiveWithDisplay(ctx, tmpPath, displayRoot, baseName, indexProg)
+	afs, err := openLocalArchiveWithDisplay(ctx, tmpPath, displayRoot, baseName, indexProg, askPass)
 	if err != nil {
 		return nil, err
 	}
@@ -440,12 +625,13 @@ func (afs *archiveFS) indexZip(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	zr, err := zip.OpenReader(afs.filePath)
+	zr, err := yzip.OpenReader(afs.filePath)
 	if err != nil {
 		return err
 	}
 	defer zr.Close()
 
+	pw, hasPass := afs.getPassword()
 	for _, f := range zr.File {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -465,8 +651,12 @@ func (afs *archiveFS) indexZip(ctx context.Context) error {
 		} else if mode.Perm() == 0 {
 			mode |= 0o644
 		}
+		encrypted := f.IsEncrypted()
 		linkName := ""
-		if isSym {
+		if isSym && (!encrypted || hasPass) {
+			if encrypted {
+				f.SetPassword(pw)
+			}
 			if rc, err := f.Open(); err == nil {
 				if b, err := io.ReadAll(io.LimitReader(rc, 4096)); err == nil {
 					linkName = string(b)
@@ -479,9 +669,113 @@ func (afs *archiveFS) indexZip(ctx context.Context) error {
 			name:      path.Base(norm),
 			isDir:     isDir,
 			isSymlink: isSym,
+			encrypted: encrypted,
 			linkName:  linkName,
 			size:      int64(f.UncompressedSize64),
-			modTime:   f.Modified,
+			modTime:   f.ModTime(),
+			mode:      mode,
+		})
+	}
+	return nil
+}
+
+func (afs *archiveFS) index7z(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	pw, hasPass := afs.getPassword()
+	zr, err := sevenzip.OpenReaderWithPassword(afs.filePath, pw)
+	if err != nil {
+		return classifySevenZipErr(err, hasPass)
+	}
+	defer zr.Close()
+
+	for _, f := range zr.File {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		fi := f.FileInfo()
+		isDir := fi.IsDir() || strings.HasSuffix(f.Name, "/")
+		norm, ok := normalizeArchivePath(f.Name)
+		if !ok {
+			continue
+		}
+		mode := fi.Mode()
+		isSym := mode&os.ModeSymlink != 0
+		if isDir {
+			mode |= os.ModeDir
+			if mode.Perm() == 0 {
+				mode |= 0o755
+			}
+		} else if !isSym && mode.Perm() == 0 {
+			mode |= 0o644
+		}
+		linkName := ""
+		if isSym {
+			if rc, oerr := f.Open(); oerr == nil {
+				if b, rerr := io.ReadAll(io.LimitReader(rc, 4096)); rerr == nil {
+					linkName = string(b)
+				}
+				rc.Close()
+			}
+		}
+		afs.addEntry(archiveEntry{
+			fullPath:  norm,
+			name:      path.Base(norm),
+			isDir:     isDir,
+			isSymlink: isSym,
+			linkName:  linkName,
+			size:      fi.Size(),
+			modTime:   fi.ModTime(),
+			mode:      mode,
+		})
+	}
+	return nil
+}
+
+func (afs *archiveFS) indexRar(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	pw, hasPass := afs.getPassword()
+	var opts []rardecode.Option
+	if hasPass {
+		opts = append(opts, rardecode.Password(pw))
+	}
+	files, err := rardecode.List(afs.filePath, opts...)
+	if err != nil {
+		return classifyRarErr(err, hasPass, false)
+	}
+	for _, f := range files {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		isDir := f.IsDir || strings.HasSuffix(f.Name, "/")
+		norm, ok := normalizeArchivePath(f.Name)
+		if !ok {
+			continue
+		}
+		mode := f.Mode()
+		isSym := mode&os.ModeSymlink != 0 || f.LinkTarget != ""
+		if isSym {
+			mode |= os.ModeSymlink
+		} else if isDir {
+			mode |= os.ModeDir
+			if mode.Perm() == 0 {
+				mode |= 0o755
+			}
+		} else if mode.Perm() == 0 {
+			mode |= 0o644
+		}
+		afs.addEntry(archiveEntry{
+			fullPath:  norm,
+			name:      path.Base(norm),
+			isDir:     isDir,
+			isSymlink: isSym,
+			encrypted: f.Encrypted || f.HeaderEncrypted,
+			linkName:  f.LinkTarget,
+			size:      f.UnPackedSize,
+			modTime:   f.ModificationTime,
 			mode:      mode,
 		})
 	}
@@ -618,39 +912,148 @@ func joinInner(dir, name string) string {
 }
 
 // readEntry reads up to limit bytes of the named regular file inside
-// the archive. Returns (data, truncated, error).
+// the archive. Returns (data, truncated, error). Encrypted entries
+// without a matching password return errArchivePasswordRequired or
+// errArchiveWrongPassword.
 func (afs *archiveFS) readEntry(innerPath string, limit int64) ([]byte, bool, error) {
-	if afs.kind == archZip {
-		zr, err := zip.OpenReader(afs.filePath)
+	switch afs.kind {
+	case archZip:
+		return afs.readZipEntry(innerPath, limit)
+	case arch7z:
+		return afs.read7zEntry(innerPath, limit)
+	case archRar:
+		return afs.readRarEntry(innerPath, limit)
+	default:
+		return afs.readTarEntry(innerPath, limit)
+	}
+}
+
+func (afs *archiveFS) readZipEntry(innerPath string, limit int64) ([]byte, bool, error) {
+	zr, err := yzip.OpenReader(afs.filePath)
+	if err != nil {
+		return nil, false, err
+	}
+	defer zr.Close()
+
+	pw, hasPass := afs.getPassword()
+	// Scan backwards so the last duplicate member wins (matching byPath).
+	for i := len(zr.File) - 1; i >= 0; i-- {
+		f := zr.File[i]
+		norm, ok := normalizeArchivePath(f.Name)
+		if !ok || norm != innerPath {
+			continue
+		}
+		encrypted := f.IsEncrypted()
+		if encrypted {
+			if !hasPass {
+				return nil, false, errArchivePasswordRequired
+			}
+			f.SetPassword(pw)
+		}
+		rc, err := f.Open()
 		if err != nil {
+			if encrypted && isZipPasswordErr(err) {
+				return nil, false, errArchiveWrongPassword
+			}
 			return nil, false, err
 		}
-		defer zr.Close()
-
-		// Scan backwards so the last duplicate member wins (matching byPath).
-		for i := len(zr.File) - 1; i >= 0; i-- {
-			f := zr.File[i]
-			norm, ok := normalizeArchivePath(f.Name)
-			if !ok || norm != innerPath {
-				continue
+		data, err := io.ReadAll(io.LimitReader(rc, limit+1))
+		_ = rc.Close()
+		if err != nil {
+			if encrypted && isZipPasswordErr(err) {
+				return nil, false, errArchiveWrongPassword
 			}
-			rc, err := f.Open()
-			if err != nil {
-				return nil, false, err
-			}
-			defer rc.Close()
-			data, err := io.ReadAll(io.LimitReader(rc, limit+1))
-			if err != nil {
-				return nil, false, err
-			}
-			if int64(len(data)) > limit {
-				return data[:limit], true, nil
-			}
-			return data, false, nil
+			return nil, false, err
 		}
+		if int64(len(data)) > limit {
+			return data[:limit], true, nil
+		}
+		return data, false, nil
+	}
+	return nil, false, fmt.Errorf("entry not found in archive: %s", innerPath)
+}
+
+func (afs *archiveFS) read7zEntry(innerPath string, limit int64) ([]byte, bool, error) {
+	pw, hasPass := afs.getPassword()
+	zr, err := sevenzip.OpenReaderWithPassword(afs.filePath, pw)
+	if err != nil {
+		return nil, false, classifySevenZipErr(err, hasPass)
+	}
+	defer zr.Close()
+
+	for i := len(zr.File) - 1; i >= 0; i-- {
+		f := zr.File[i]
+		norm, ok := normalizeArchivePath(f.Name)
+		if !ok || norm != innerPath {
+			continue
+		}
+		rc, err := f.Open()
+		if err != nil {
+			return nil, false, classifySevenZipErr(err, hasPass)
+		}
+		data, err := io.ReadAll(io.LimitReader(rc, limit+1))
+		_ = rc.Close()
+		if err != nil {
+			return nil, false, classifySevenZipErr(err, hasPass)
+		}
+		if int64(len(data)) > limit {
+			return data[:limit], true, nil
+		}
+		return data, false, nil
+	}
+	return nil, false, fmt.Errorf("entry not found in archive: %s", innerPath)
+}
+
+func (afs *archiveFS) readRarEntry(innerPath string, limit int64) ([]byte, bool, error) {
+	pw, hasPass := afs.getPassword()
+	var opts []rardecode.Option
+	if hasPass {
+		opts = append(opts, rardecode.Password(pw))
+	}
+	rc, err := rardecode.OpenReader(afs.filePath, opts...)
+	if err != nil {
+		return nil, false, classifyRarErr(err, hasPass, false)
+	}
+	defer rc.Close()
+
+	var found bool
+	var out []byte
+	var trunc bool
+	for {
+		hdr, err := rc.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, false, classifyRarErr(err, hasPass, false)
+		}
+		norm, ok := normalizeArchivePath(hdr.Name)
+		if !ok || norm != innerPath {
+			continue
+		}
+		if hdr.Encrypted && !hasPass {
+			return nil, false, errArchivePasswordRequired
+		}
+		data, err := io.ReadAll(io.LimitReader(rc, limit+1))
+		if err != nil {
+			return nil, false, classifyRarErr(err, hasPass, hdr.Encrypted)
+		}
+		found = true
+		if int64(len(data)) > limit {
+			out = data[:limit]
+			trunc = true
+		} else {
+			out = data
+			trunc = false
+		}
+	}
+	if !found {
 		return nil, false, fmt.Errorf("entry not found in archive: %s", innerPath)
 	}
+	return out, trunc, nil
+}
 
+func (afs *archiveFS) readTarEntry(innerPath string, limit int64) ([]byte, bool, error) {
 	tr, closeStream, err := afs.openTarStream()
 	if err != nil {
 		return nil, false, err
@@ -768,6 +1171,7 @@ func extractArchiveToFS(ctx context.Context, afs *archiveFS, innerPath string, d
 		rep:        opts.rep,
 		onProgress: opts.onProgress,
 		onConflict: opts.onConflict,
+		onPassword: opts.onPassword,
 		total:      totalBytes,
 		filesTotal: totalFiles,
 	}
@@ -782,12 +1186,7 @@ func extractArchiveToFS(ctx context.Context, afs *archiveFS, innerPath string, d
 		}
 	}
 
-	var err error
-	if afs.kind == archZip {
-		err = c.extractZip(ctx, afs, rootEntry, dst)
-	} else {
-		err = c.extractTar(ctx, afs, rootEntry, dst)
-	}
+	err := c.extractRoot(ctx, afs, rootEntry, dst)
 	return c.stats, err
 }
 
@@ -845,6 +1244,7 @@ func extractManyArchiveToFS(ctx context.Context, afs *archiveFS, innerPaths []st
 		rep:        opts.rep,
 		onProgress: opts.onProgress,
 		onConflict: opts.onConflict,
+		onPassword: opts.onPassword,
 		total:      total,
 		filesTotal: totalFiles,
 	}
@@ -862,17 +1262,60 @@ func extractManyArchiveToFS(ctx context.Context, afs *archiveFS, innerPaths []st
 				return c.stats, err
 			}
 		}
-		var err error
-		if afs.kind == archZip {
-			err = c.extractZip(ctx, afs, rootEntry, dst)
-		} else {
-			err = c.extractTar(ctx, afs, rootEntry, dst)
-		}
-		if err != nil {
+		if err := c.extractRoot(ctx, afs, rootEntry, dst); err != nil {
 			return c.stats, err
 		}
 	}
 	return c.stats, nil
+}
+
+func (c *copier) extractRoot(ctx context.Context, afs *archiveFS, root archiveEntry, dst string) error {
+	switch afs.kind {
+	case archZip:
+		return c.extractZip(ctx, afs, root, dst)
+	case arch7z:
+		return c.extract7z(ctx, afs, root, dst)
+	case archRar:
+		return c.extractRar(ctx, afs, root, dst)
+	default:
+		return c.extractTar(ctx, afs, root, dst)
+	}
+}
+
+func (c *copier) askArchivePassword(ctx context.Context, afs *archiveFS, wrongPass bool) error {
+	if c.onPassword == nil {
+		if wrongPass {
+			return errArchiveWrongPassword
+		}
+		return errArchivePasswordRequired
+	}
+	pw, err := c.onPassword(ctx, afs.baseName(), wrongPass)
+	if err != nil {
+		return err
+	}
+	afs.setPassword(pw)
+	return nil
+}
+
+func (c *copier) ensureSynthesizedDirs(afs *archiveFS, root archiveEntry, dst string) error {
+	if !root.isDir {
+		return nil
+	}
+	prefix := root.fullPath + "/"
+	for p, item := range afs.byPath {
+		if item.isDir && strings.HasPrefix(p, prefix) {
+			if host, _, ok := mapArchiveTarget(c.dstFS, root, p, dst); ok {
+				mode := item.mode.Perm()
+				if mode == 0 {
+					mode = 0o755
+				}
+				if err := c.dstFS.MkdirAll(host, mode); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
 }
 
 // mapArchiveTarget maps a member's normalized archive path to its
@@ -905,28 +1348,14 @@ func mapArchiveTarget(dstFS fileSystem, root archiveEntry, memberPath, dst strin
 }
 
 func (c *copier) extractZip(ctx context.Context, afs *archiveFS, root archiveEntry, dst string) error {
-	zr, err := zip.OpenReader(afs.filePath)
+	zr, err := yzip.OpenReader(afs.filePath)
 	if err != nil {
 		return err
 	}
 	defer zr.Close()
 
-	// Ensure any synthesized intermediate directories under root exist.
-	if root.isDir {
-		prefix := root.fullPath + "/"
-		for p, item := range afs.byPath {
-			if item.isDir && strings.HasPrefix(p, prefix) {
-				if host, _, ok := mapArchiveTarget(c.dstFS, root, p, dst); ok {
-					mode := item.mode.Perm()
-					if mode == 0 {
-						mode = 0o755
-					}
-					if err := c.dstFS.MkdirAll(host, mode); err != nil {
-						return err
-					}
-				}
-			}
-		}
+	if err := c.ensureSynthesizedDirs(afs, root, dst); err != nil {
+		return err
 	}
 
 	for _, f := range zr.File {
@@ -961,31 +1390,387 @@ func (c *copier) extractZip(ctx context.Context, afs *archiveFS, root archiveEnt
 		entry, exists := afs.byPath[norm]
 		if !exists {
 			entry = archiveEntry{
-				fullPath: norm,
-				name:     path.Base(norm),
-				size:     int64(f.UncompressedSize64),
-				modTime:  f.Modified,
-				mode:     f.Mode(),
+				fullPath:  norm,
+				name:      path.Base(norm),
+				encrypted: f.IsEncrypted(),
+				size:      int64(f.UncompressedSize64),
+				modTime:   f.ModTime(),
+				mode:      f.Mode(),
 			}
 		}
 		srcDisplay := afs.baseName() + ":/" + entry.fullPath
+		encrypted := f.IsEncrypted()
 		if entry.isSymlink {
+			if entry.linkName == "" && encrypted {
+				for {
+					pw, hasPass := afs.getPassword()
+					if !hasPass {
+						if err := c.askArchivePassword(ctx, afs, false); err != nil {
+							return err
+						}
+						continue
+					}
+					f.SetPassword(pw)
+					rc, oerr := f.Open()
+					if oerr != nil {
+						if isZipPasswordErr(oerr) {
+							if err := c.askArchivePassword(ctx, afs, true); err != nil {
+								return err
+							}
+							continue
+						}
+						return oerr
+					}
+					b, rerr := io.ReadAll(io.LimitReader(rc, 4096))
+					_ = rc.Close()
+					if rerr != nil {
+						if isZipPasswordErr(rerr) {
+							if err := c.askArchivePassword(ctx, afs, true); err != nil {
+								return err
+							}
+							continue
+						}
+						return rerr
+					}
+					entry.linkName = string(b)
+					break
+				}
+			}
 			if err := c.extractSymlink(ctx, entry, srcDisplay, hostDst, relName); err != nil {
 				return err
 			}
 			continue
 		}
-		rc, err := f.Open()
-		if err != nil {
-			return err
-		}
-		err = c.extractStream(ctx, rc, entry, srcDisplay, hostDst, relName)
-		rc.Close()
-		if err != nil {
-			return err
+
+		for {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if encrypted {
+				pw, hasPass := afs.getPassword()
+				if !hasPass {
+					if err := c.askArchivePassword(ctx, afs, false); err != nil {
+						return err
+					}
+					continue
+				}
+				f.SetPassword(pw)
+			}
+			rc, oerr := f.Open()
+			if oerr != nil {
+				if encrypted && isZipPasswordErr(oerr) {
+					if err := c.askArchivePassword(ctx, afs, true); err != nil {
+						return err
+					}
+					continue
+				}
+				return oerr
+			}
+			var reader io.Reader = rc
+			if encrypted {
+				probed, perr := probeEncryptedReader(rc)
+				if perr != nil {
+					_ = rc.Close()
+					if isZipPasswordErr(perr) {
+						if err := c.askArchivePassword(ctx, afs, true); err != nil {
+							return err
+						}
+						continue
+					}
+					return perr
+				}
+				reader = probed
+			}
+			prevDone, prevFileDone := c.done, c.fileDone
+			err = c.extractStream(ctx, reader, entry, srcDisplay, hostDst, relName)
+			_ = rc.Close()
+			if err != nil {
+				if encrypted && isZipPasswordErr(err) {
+					c.done, c.fileDone = prevDone, prevFileDone
+					if perr := c.askArchivePassword(ctx, afs, true); perr != nil {
+						return perr
+					}
+					continue
+				}
+				return err
+			}
+			break
 		}
 	}
 	return nil
+}
+
+func (c *copier) extract7z(ctx context.Context, afs *archiveFS, root archiveEntry, dst string) error {
+	if err := c.ensureSynthesizedDirs(afs, root, dst); err != nil {
+		return err
+	}
+	startIdx := 0
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		pw, hasPass := afs.getPassword()
+		zr, err := sevenzip.OpenReaderWithPassword(afs.filePath, pw)
+		if err != nil {
+			cerr := classifySevenZipErr(err, hasPass)
+			if isArchivePasswordError(cerr) {
+				if perr := c.askArchivePassword(ctx, afs, errors.Is(cerr, errArchiveWrongPassword)); perr != nil {
+					return perr
+				}
+				continue
+			}
+			return cerr
+		}
+
+		needRetry := false
+		wrongPass := false
+		for i := startIdx; i < len(zr.File); i++ {
+			if err := ctx.Err(); err != nil {
+				_ = zr.Close()
+				return err
+			}
+			f := zr.File[i]
+			norm, ok := normalizeArchivePath(f.Name)
+			if !ok {
+				startIdx = i + 1
+				continue
+			}
+			hostDst, relName, match := mapArchiveTarget(c.dstFS, root, norm, dst)
+			if !match {
+				startIdx = i + 1
+				continue
+			}
+			fi := f.FileInfo()
+			isDir := fi.IsDir() || strings.HasSuffix(f.Name, "/")
+			if isDir {
+				if dstInfo, err := c.dstFS.Lstat(hostDst); err == nil && !dstInfo.IsDir() {
+					_ = zr.Close()
+					return fmt.Errorf("cannot overwrite non-directory %q with directory", relName)
+				}
+				mode := fi.Mode().Perm()
+				if mode == 0 {
+					mode = 0o755
+				}
+				if err := c.dstFS.MkdirAll(hostDst, mode); err != nil {
+					_ = zr.Close()
+					return err
+				}
+				startIdx = i + 1
+				continue
+			}
+			if err := c.dstFS.MkdirAll(c.dstFS.Dir(hostDst), 0o755); err != nil {
+				_ = zr.Close()
+				return err
+			}
+			entry, exists := afs.byPath[norm]
+			if !exists {
+				entry = archiveEntry{
+					fullPath: norm,
+					name:     path.Base(norm),
+					size:     fi.Size(),
+					modTime:  fi.ModTime(),
+					mode:     fi.Mode(),
+				}
+			}
+			srcDisplay := afs.baseName() + ":/" + entry.fullPath
+			if entry.isSymlink {
+				if err := c.extractSymlink(ctx, entry, srcDisplay, hostDst, relName); err != nil {
+					_ = zr.Close()
+					return err
+				}
+				startIdx = i + 1
+				continue
+			}
+
+			rc, oerr := f.Open()
+			if oerr != nil {
+				cerr := classifySevenZipErr(oerr, hasPass)
+				if isArchivePasswordError(cerr) {
+					needRetry = true
+					wrongPass = errors.Is(cerr, errArchiveWrongPassword)
+					break
+				}
+				_ = zr.Close()
+				return cerr
+			}
+			probed, perr := probeEncryptedReader(rc)
+			if perr != nil {
+				_ = rc.Close()
+				cerr := classifySevenZipErr(perr, hasPass)
+				if isArchivePasswordError(cerr) {
+					needRetry = true
+					wrongPass = errors.Is(cerr, errArchiveWrongPassword)
+					break
+				}
+				_ = zr.Close()
+				return cerr
+			}
+			prevDone, prevFileDone := c.done, c.fileDone
+			err = c.extractStream(ctx, probed, entry, srcDisplay, hostDst, relName)
+			_ = rc.Close()
+			if err != nil {
+				cerr := classifySevenZipErr(err, hasPass)
+				if isArchivePasswordError(cerr) {
+					c.done, c.fileDone = prevDone, prevFileDone
+					needRetry = true
+					wrongPass = errors.Is(cerr, errArchiveWrongPassword)
+					break
+				}
+				_ = zr.Close()
+				return cerr
+			}
+			startIdx = i + 1
+		}
+		_ = zr.Close()
+		if needRetry {
+			if perr := c.askArchivePassword(ctx, afs, wrongPass); perr != nil {
+				return perr
+			}
+			continue
+		}
+		return nil
+	}
+}
+
+func (c *copier) extractRar(ctx context.Context, afs *archiveFS, root archiveEntry, dst string) error {
+	if err := c.ensureSynthesizedDirs(afs, root, dst); err != nil {
+		return err
+	}
+	extracted := make(map[string]bool)
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		pw, hasPass := afs.getPassword()
+		var opts []rardecode.Option
+		if hasPass {
+			opts = append(opts, rardecode.Password(pw))
+		}
+		rc, err := rardecode.OpenReader(afs.filePath, opts...)
+		if err != nil {
+			cerr := classifyRarErr(err, hasPass, false)
+			if isArchivePasswordError(cerr) {
+				if perr := c.askArchivePassword(ctx, afs, errors.Is(cerr, errArchiveWrongPassword)); perr != nil {
+					return perr
+				}
+				continue
+			}
+			return cerr
+		}
+
+		needRetry := false
+		wrongPass := false
+		for {
+			if err := ctx.Err(); err != nil {
+				_ = rc.Close()
+				return err
+			}
+			hdr, nerr := rc.Next()
+			if errors.Is(nerr, io.EOF) {
+				break
+			}
+			if nerr != nil {
+				cerr := classifyRarErr(nerr, hasPass, false)
+				if isArchivePasswordError(cerr) {
+					needRetry = true
+					wrongPass = errors.Is(cerr, errArchiveWrongPassword)
+					break
+				}
+				_ = rc.Close()
+				return cerr
+			}
+			norm, ok := normalizeArchivePath(hdr.Name)
+			if !ok || extracted[norm] {
+				continue
+			}
+			hostDst, relName, match := mapArchiveTarget(c.dstFS, root, norm, dst)
+			if !match {
+				continue
+			}
+			isDir := hdr.IsDir || strings.HasSuffix(hdr.Name, "/")
+			if isDir {
+				if dstInfo, err := c.dstFS.Lstat(hostDst); err == nil && !dstInfo.IsDir() {
+					_ = rc.Close()
+					return fmt.Errorf("cannot overwrite non-directory %q with directory", relName)
+				}
+				mode := hdr.Mode().Perm()
+				if mode == 0 {
+					mode = 0o755
+				}
+				if err := c.dstFS.MkdirAll(hostDst, mode); err != nil {
+					_ = rc.Close()
+					return err
+				}
+				extracted[norm] = true
+				continue
+			}
+			if err := c.dstFS.MkdirAll(c.dstFS.Dir(hostDst), 0o755); err != nil {
+				_ = rc.Close()
+				return err
+			}
+			entry := archiveEntry{
+				fullPath:  norm,
+				name:      path.Base(norm),
+				isSymlink: hdr.Mode()&os.ModeSymlink != 0 || hdr.LinkTarget != "",
+				encrypted: hdr.Encrypted || hdr.HeaderEncrypted,
+				linkName:  hdr.LinkTarget,
+				size:      hdr.UnPackedSize,
+				modTime:   hdr.ModificationTime,
+				mode:      hdr.Mode(),
+			}
+			srcDisplay := afs.baseName() + ":/" + entry.fullPath
+			if entry.isSymlink {
+				entry.mode |= os.ModeSymlink
+				if err := c.extractSymlink(ctx, entry, srcDisplay, hostDst, relName); err != nil {
+					_ = rc.Close()
+					return err
+				}
+				extracted[norm] = true
+				continue
+			}
+			if hdr.Encrypted && !hasPass {
+				needRetry = true
+				wrongPass = false
+				break
+			}
+			var reader io.Reader = rc
+			if hdr.Encrypted {
+				probed, perr := probeEncryptedReader(rc)
+				if perr != nil {
+					cerr := classifyRarErr(perr, hasPass, true)
+					if isArchivePasswordError(cerr) {
+						needRetry = true
+						wrongPass = errors.Is(cerr, errArchiveWrongPassword)
+						break
+					}
+					_ = rc.Close()
+					return cerr
+				}
+				reader = probed
+			}
+			prevDone, prevFileDone := c.done, c.fileDone
+			if err := c.extractStream(ctx, reader, entry, srcDisplay, hostDst, relName); err != nil {
+				cerr := classifyRarErr(err, hasPass, hdr.Encrypted)
+				if isArchivePasswordError(cerr) {
+					c.done, c.fileDone = prevDone, prevFileDone
+					needRetry = true
+					wrongPass = errors.Is(cerr, errArchiveWrongPassword)
+					break
+				}
+				_ = rc.Close()
+				return cerr
+			}
+			extracted[norm] = true
+		}
+		_ = rc.Close()
+		if needRetry {
+			if perr := c.askArchivePassword(ctx, afs, wrongPass); perr != nil {
+				return perr
+			}
+			continue
+		}
+		return nil
+	}
 }
 
 func (c *copier) extractTar(ctx context.Context, afs *archiveFS, root archiveEntry, dst string) error {
