@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/izzotopgit/lnn/internal/appinfo"
 )
 
 func TestMenuF9OpenNavigateAndClose(t *testing.T) {
@@ -41,11 +42,11 @@ func TestMenuF9OpenNavigateAndClose(t *testing.T) {
 		t.Fatalf("after cycling right barIdx = %d, want 0", m.menu.barIdx)
 	}
 
-	// Down skips separator rows inside File menu (View -> Edit -> [sep] -> Help).
+	// Down skips separator rows inside File menu (View -> Edit -> [sep] -> Command line).
 	drive(m, tea.KeyMsg{Type: tea.KeyDown}) // Edit (1)
-	drive(m, tea.KeyMsg{Type: tea.KeyDown}) // skips sep (2), lands on Help (3)
+	drive(m, tea.KeyMsg{Type: tea.KeyDown}) // skips sep (2), lands on Command line (3)
 	if m.menu.itemIdx != 3 {
-		t.Fatalf("itemIdx after skipping sep = %d, want 3 (Help)", m.menu.itemIdx)
+		t.Fatalf("itemIdx after skipping sep = %d, want 3 (Command line)", m.menu.itemIdx)
 	}
 	// Up skips separator back to Edit (1).
 	drive(m, tea.KeyMsg{Type: tea.KeyUp})
@@ -85,11 +86,15 @@ func TestMenuExecutesPanelOpsAndOptions(t *testing.T) {
 		t.Fatalf("viewMode = %d, want viewBrief", m.panels[0].viewMode)
 	}
 
-	// 2) F9 -> Left (wraps to Options) -> Down -> Enter selects Classic Blue theme.
+	// 2) F9 -> Left (wraps to Help) -> Left (Options) -> Down -> Enter selects Classic Blue theme.
 	drive(m, keyType(tea.KeyF9))
 	drive(m, tea.KeyMsg{Type: tea.KeyLeft})
+	if m.menu.barIdx != 5 || menuGroups[m.menu.barIdx].title != "Help" {
+		t.Fatalf("after left from File barIdx = %d, want 5 (Help)", m.menu.barIdx)
+	}
+	drive(m, tea.KeyMsg{Type: tea.KeyLeft})
 	if m.menu.barIdx != 4 {
-		t.Fatalf("after left from File barIdx = %d, want 4 (Options)", m.menu.barIdx)
+		t.Fatalf("after second left barIdx = %d, want 4 (Options)", m.menu.barIdx)
 	}
 	// Check active theme checkmark appears on Classic Gray.
 	if !strings.Contains(stripSGR(m.View()), "• Theme: Classic Gray") {
@@ -121,4 +126,32 @@ func TestMenuExecutesPanelOpsAndOptions(t *testing.T) {
 		t.Fatalf("File -> View did not open read-only viewer")
 	}
 	drive(m, keyType(tea.KeyEsc))
+
+	// 5) F9 -> Left (Help) -> hotkey 'a' opens About dialog with version and author.
+	drive(m, keyType(tea.KeyF9))
+	drive(m, tea.KeyMsg{Type: tea.KeyLeft})
+	drive(m, keyRune('a'))
+	if m.menu != nil {
+		t.Fatal("menu should close after opening About")
+	}
+	if m.pop == nil || m.pop.kind != popInfo || m.pop.title != "About" {
+		t.Fatalf("pop = %+v, want About info popup", m.pop)
+	}
+	view := stripSGR(m.View())
+	for _, want := range []string{appinfo.Name, appinfo.DisplayVersion(), appinfo.Author, appinfo.License, appinfo.RepoURL} {
+		if !strings.Contains(view, want) {
+			t.Errorf("About dialog missing %q:\n%s", want, view)
+		}
+	}
+	drive(m, keyType(tea.KeyEsc))
+	if m.pop != nil {
+		t.Fatal("Esc did not close About dialog")
+	}
+
+	// 6) Top menu bar displays the application version on an 80-col screen.
+	m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	topRow := stripSGR(strings.Split(m.View(), "\n")[0])
+	if !strings.Contains(topRow, appinfo.DisplayVersion()) {
+		t.Errorf("top menu bar on 80 cols missing %q: %q", appinfo.DisplayVersion(), topRow)
+	}
 }

@@ -294,6 +294,20 @@ func TestMouseMenuBarAndSubmenu(t *testing.T) {
 		t.Fatalf("theme = %q, want Classic Gray", m.theme.Name)
 	}
 
+	// Click "Help" on row 0 opens Help dropdown (barIdx 5), clicking "About" opens About popup.
+	helpX := findSubstringInRow(t, rows[0], "Help")
+	drive(m, mouseClick(helpX, 0))
+	if m.menu == nil || m.menu.barIdx != 5 {
+		t.Fatalf("menu after clicking Help = %+v", m.menu)
+	}
+	_, hTop, hLeft, _ := m.menuDropdownBox(m.menu.barIdx, m.menu.itemIdx, 80)
+	// Item 0 = Key reference (hTop+1), item 1 = sep (hTop+2), item 2 = About (hTop+3).
+	drive(m, mouseClick(hLeft+3, hTop+3))
+	if m.menu != nil || m.pop == nil || m.pop.title != "About" {
+		t.Fatalf("clicking Help -> About gave menu=%+v pop=%+v", m.menu, m.pop)
+	}
+	drive(m, keyType(tea.KeyEsc))
+
 	// Clicking outside open menu closes it.
 	drive(m, mouseClick(optX, 0))
 	drive(m, mouseClick(5, 20))

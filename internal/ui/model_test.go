@@ -438,15 +438,17 @@ func TestThemeOptionsViaMenu(t *testing.T) {
 	if m.theme.Name != "Classic Gray" {
 		t.Fatalf("default theme = %q, want Classic Gray", m.theme.Name)
 	}
-	// F9 -> Left (Options) -> hotkey 'b' (Classic Blue)
+	// F9 -> Left (Help) -> Left (Options) -> hotkey 'b' (Classic Blue)
 	drive(m, keyType(tea.KeyF9))
+	drive(m, tea.KeyMsg{Type: tea.KeyLeft})
 	drive(m, tea.KeyMsg{Type: tea.KeyLeft})
 	drive(m, keyRune('b'))
 	if m.theme.Name != "Classic Blue" {
 		t.Fatalf("after Options->Classic Blue theme = %q, want Classic Blue", m.theme.Name)
 	}
-	// F9 -> Left (Options) -> hotkey 'g' (Classic Gray)
+	// F9 -> Left (Help) -> Left (Options) -> hotkey 'g' (Classic Gray)
 	drive(m, keyType(tea.KeyF9))
+	drive(m, tea.KeyMsg{Type: tea.KeyLeft})
 	drive(m, tea.KeyMsg{Type: tea.KeyLeft})
 	drive(m, keyRune('g'))
 	if m.theme.Name != "Classic Gray" {
