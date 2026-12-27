@@ -473,6 +473,10 @@ func (m *model) finishShellExec(msg shellExecDoneMsg) (tea.Model, tea.Cmd) {
 		m.message = fmt.Sprintf("subshell exited (%d)", msg.exitCode)
 	}
 
+	// Clear lastTitle so the active path title is re-asserted if the
+	// foreground command or subshell overwrote the terminal title.
+	m.lastTitle = ""
+
 	// Bubble Tea's ReleaseTerminal disables mouse reporting and
 	// RestoreTerminal does not re-enable it, so restore cell motion here.
 	return m, tea.EnableMouseCellMotion

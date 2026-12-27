@@ -14,12 +14,22 @@ import (
 func keyType(t tea.KeyType) tea.KeyMsg { return tea.KeyMsg{Type: t} }
 
 // drive feeds a message to the model and runs any resulting commands
-// (background file operations) to completion.
+// (background file operations, batched commands) to completion.
 func drive(m *model, msg tea.Msg) {
 	_, cmd := m.Update(msg)
+	drainCmd(m, cmd)
+}
+
+func drainCmd(m *model, cmd tea.Cmd) {
 	for cmd != nil {
 		next := cmd()
 		if next == nil {
+			return
+		}
+		if batch, ok := next.(tea.BatchMsg); ok {
+			for _, c := range batch {
+				drainCmd(m, c)
+			}
 			return
 		}
 		_, cmd = m.Update(next)

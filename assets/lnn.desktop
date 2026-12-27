@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=LN Navigator
+GenericName=File Manager
+Comment=Orthodox two-panel file manager for the terminal
+Exec=lnn %f
+Icon=lnn
+Terminal=true
+Categories=System;FileTools;FileManager;ConsoleOnly;
+Keywords=file;manager;orthodox;commander;navigator;mc;dn;tui;
+StartupNotify=false
+StartupWMClass=lnn

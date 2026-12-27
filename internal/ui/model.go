@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -35,6 +36,8 @@ type model struct {
 	quitting bool
 
 	configDir string // user config dir (~/.config/lnn); empty on bare NewModel
+	homeDir   string // user home dir for "~" window title shortening
+	lastTitle string // last terminal window title emitted via OSC 2
 
 	themes   []loadedTheme
 	theme    Theme
@@ -111,11 +114,13 @@ func NewModel(startDir string) tea.Model {
 // directories for the left and right panels (pure defaults, no disk config).
 func NewModelWithDirs(leftDir, rightDir string) tea.Model {
 	themes := builtinLoadedThemes()
+	home, _ := os.UserHomeDir()
 	return &model{
 		panels:           [2]*panel{newPanel(leftDir), newPanel(rightDir)},
 		themes:           themes,
 		theme:            themes[0].theme,
 		themeIdx:         0,
+		homeDir:          home,
 		now:              time.Now,
 		opClearTagsPanel: -1,
 	}
@@ -150,7 +155,7 @@ func NewModelWithOptions(leftDir, rightDir string, opts LaunchOptions) tea.Model
 	return m
 }
 
-func (m *model) Init() tea.Cmd { return nil }
+func (m *model) Init() tea.Cmd { return m.syncWindowTitle(nil) }
 
 // screenWidth / screenHeight return effective dimensions with 80x24
 // defaults so navigation and rendering agree even before WindowSizeMsg.
@@ -181,6 +186,11 @@ func (m *model) listHeight() int {
 }
 
 func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	next, cmd := m.update(msg)
+	return next, m.syncWindowTitle(cmd)
+}
+
+func (m *model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.width, m.height = msg.Width, msg.Height

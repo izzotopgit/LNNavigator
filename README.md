@@ -47,9 +47,10 @@ An orthodox file manager for the terminal inspired by DOS Navigator
 ## Build & Run
 
 ```sh
-make build        # produces bin/lnn
+make build           # produces bin/lnn
 make test
 make run
+make install-desktop # installs .desktop launcher and hicolor icons to ~/.local/share
 ./bin/lnn [--version] [--theme <name>] [--config-dir <dir>] [leftDir [rightDir]]
 ```
 
@@ -87,8 +88,11 @@ Mouse              click/double-click, wheel, scrollbar drag, header sort, menu/
 ## Layout
 
 ```text
+assets/                    SVG/PNG application icons and Linux .desktop entry
 cmd/lnn                    entry point & CLI args
 internal/appinfo           version, author, and license metadata
+internal/winicon           pure-Go X11 _NET_WM_ICON setter/restorer
+internal/ui/title.go       dynamic OSC 2 terminal window title syncing
 internal/ui/model.go       Bubble Tea model, Update router, op lifecycle
 internal/ui/mouse.go       TUI mouse hit-testing & handlers (panels, menus, dialogs, viewer)
 internal/ui/panel.go       panel listing, sorting, history, quick find
