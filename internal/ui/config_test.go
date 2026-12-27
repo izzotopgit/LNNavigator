@@ -69,7 +69,8 @@ func TestBuiltinSpecsCompileCleanly(t *testing.T) {
 			t.Errorf("%s header/title mismatch: got (%q,%q) want (%q,%q)",
 				tc.spec.Name, got.HeaderSort, got.TitleActive, tc.want.HeaderSort, tc.want.TitleActive)
 		}
-		if got.ViewerBG != tc.want.ViewerBG || got.ViewerBase != tc.want.ViewerBase {
+		if got.ViewerBG != tc.want.ViewerBG || got.ViewerBase != tc.want.ViewerBase ||
+			got.ViewerMatch != tc.want.ViewerMatch || got.ViewerCurMatch != tc.want.ViewerCurMatch {
 			t.Errorf("%s viewer colors mismatch", tc.spec.Name)
 		}
 		if !strings.Contains(got.DialogBtnSel, "48;5;37") {

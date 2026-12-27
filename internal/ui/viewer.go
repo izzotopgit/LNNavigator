@@ -22,20 +22,27 @@ const maxViewBytes = 1 << 20 // 1 MiB
 // viewer is the modal full-screen file state behind F3 (view) and F4
 // (edit). A nil *viewer on the model means the viewer is closed.
 type viewer struct {
-	fs          fileSystem  // hostFS or *remoteFS (nil for read-only archive members)
-	path        string      // filesystem path on fs
-	displayPath string      // path shown in the top info bar
-	fileMode    os.FileMode // original permission bits, preserved on save
-	fileSize    int64       // original file size
-	lines       []string    // file content split into lines
-	cursor      int         // line index of the cursor
-	offset      int         // first visible line
-	colOffset   int         // horizontal scroll offset (in runes)
-	rw          bool        // false = read-only view (F3), true = editor (F4)
-	trunc       bool        // content was truncated at maxViewBytes
-	dirty       bool        // editor has unsaved changes
-	confirm     bool        // showing the "Save changes?" DN dialog
-	confirmSel  int         // 0=Yes, 1=No (discard), 2=Cancel
+	fs             fileSystem         // hostFS or *remoteFS (nil for read-only archive members)
+	path           string             // filesystem path on fs
+	displayPath    string             // path shown in the top info bar
+	fileMode       os.FileMode        // original permission bits, preserved on save
+	fileSize       int64              // original file size
+	lines          []string           // file content split into lines
+	cursor         int                // line index of the cursor
+	offset         int                // first visible line
+	colOffset      int                // horizontal scroll offset (in runes)
+	rw             bool               // false = read-only view (F3), true = editor (F4)
+	trunc          bool               // content was truncated at maxViewBytes
+	dirty          bool               // editor has unsaved changes
+	confirm        bool               // showing the "Save changes?" DN dialog
+	confirmSel     int                // 0=Yes, 1=No (discard), 2=Cancel
+	helpOpen       bool               // showing F1 viewer/editor key reference dialog
+	search         viewerSearchDialog // modal F7 / '/' Search dialog state
+	searchQuery    string             // active search query (empty = no active search)
+	searchCase     bool               // active search case sensitivity
+	searchBackward bool               // active search default direction
+	matches        []viewerMatch      // all non-overlapping matches in lines
+	matchIdx       int                // active match index in matches (-1 = none)
 }
 
 func (v *viewer) baseName() string {
@@ -131,6 +138,7 @@ func (m *model) openViewerArchiveEntry(afs *archiveFS, innerPath string, size in
 		fileSize: size,
 		rw:       false,
 		trunc:    trunc,
+		matchIdx: -1,
 	}
 	text := strings.ReplaceAll(string(data), "\r\n", "\n")
 	v.lines = strings.Split(text, "\n")
@@ -182,6 +190,7 @@ func (m *model) openViewerFSFile(fsys fileSystem, remotePrefix, filePath string,
 		fileMode:    mode,
 		fileSize:    fsize,
 		rw:          rw,
+		matchIdx:    -1,
 	}
 	if int64(len(data)) > maxViewBytes {
 		data = data[:maxViewBytes]
@@ -289,7 +298,11 @@ func (m *model) moveViewer(delta int) {
 	if m.cursorCol > n {
 		m.cursorCol = n
 	}
-	m.ensureViewerColVisible()
+	if v.rw {
+		m.ensureViewerColVisible()
+	} else if delta != 0 {
+		v.colOffset = 0
+	}
 
 	h := m.viewerContentHeight()
 	if v.cursor < v.offset {
@@ -405,6 +418,16 @@ func (m *model) viewerKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	if v.confirm {
 		return m.viewerConfirmKey(msg)
 	}
+	if v.search.open {
+		return m.viewerSearchKey(msg)
+	}
+	if v.helpOpen {
+		switch msg.String() {
+		case "esc", "enter", " ", "f1", "q":
+			v.helpOpen = false
+		}
+		return m, nil
+	}
 
 	s := msg.String()
 
@@ -412,30 +435,52 @@ func (m *model) viewerKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch s {
 	case "esc", "f3", "f10":
 		return m.viewerEsc()
+	case "f1":
+		v.helpOpen = true
+		return m, nil
 	case "f2", "ctrl+s":
 		if v.rw {
 			return m.saveViewer()
 		}
 		return m, nil
+	case "f7", "ctrl+f":
+		m.openViewerSearch(false, false)
+		return m, nil
+	case "f8", "ctrl+n", "alt+n":
+		m.viewerStepMatch(true)
+		return m, nil
+	case "f6", "ctrl+p", "alt+p":
+		m.viewerStepMatch(false)
+		return m, nil
+	case "f19": // Shift+F7 in xterm/vt terminfo ("search again")
+		m.viewerRepeatMatch(false)
+		return m, nil
 	case "up":
+		m.message = ""
 		m.moveViewer(-1)
 		return m, nil
 	case "down":
+		m.message = ""
 		m.moveViewer(1)
 		return m, nil
 	case "pgup":
+		m.message = ""
 		m.moveViewer(-m.viewerContentHeight())
 		return m, nil
 	case "pgdown":
+		m.message = ""
 		m.moveViewer(m.viewerContentHeight())
 		return m, nil
 	case "left":
+		m.message = ""
 		m.moveViewerCol(-1)
 		return m, nil
 	case "right":
+		m.message = ""
 		m.moveViewerCol(1)
 		return m, nil
 	case "home":
+		m.message = ""
 		if v.rw {
 			m.cursorCol = 0
 			m.ensureViewerColVisible()
@@ -444,6 +489,7 @@ func (m *model) viewerKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	case "end":
+		m.message = ""
 		if v.rw {
 			m.cursorCol = utf8.RuneCountInString(v.lines[v.cursor])
 			m.ensureViewerColVisible()
@@ -453,20 +499,33 @@ func (m *model) viewerKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
-	// Read-only viewer shortcuts (j/k/g/G/space/q).
+	// Read-only viewer shortcuts (j/k/g/G/space/q + vim/less search /, ?, n, N).
 	if !v.rw {
 		switch s {
 		case "q":
 			return m.viewerEsc()
+		case "/":
+			m.openViewerSearch(true, false)
+		case "?":
+			m.openViewerSearch(true, true)
+		case "n":
+			m.viewerRepeatMatch(false)
+		case "N":
+			m.viewerRepeatMatch(true)
 		case " ":
+			m.message = ""
 			m.moveViewer(m.viewerContentHeight())
 		case "j":
+			m.message = ""
 			m.moveViewer(1)
 		case "k":
+			m.message = ""
 			m.moveViewer(-1)
 		case "g":
+			m.message = ""
 			m.moveViewer(-len(v.lines))
 		case "G":
+			m.message = ""
 			m.moveViewer(len(v.lines))
 		}
 		return m, nil
@@ -479,33 +538,41 @@ func (m *model) viewerKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	m.message = ""
+	edited := false
 	switch msg.Type {
 	case tea.KeyRunes:
+		if msg.Alt {
+			return m, nil
+		}
 		for _, r := range msg.Runes {
 			if r >= 0x20 {
 				m.insertRune(r)
-				v.dirty = true
+				edited = true
 			}
 		}
 	case tea.KeySpace:
 		m.insertRune(' ')
-		v.dirty = true
+		edited = true
 	case tea.KeyTab:
 		for range 4 {
 			m.insertRune(' ')
 		}
-		v.dirty = true
+		edited = true
 	case tea.KeyBackspace:
 		if m.backspaceRune() {
-			v.dirty = true
+			edited = true
 		}
 	case tea.KeyDelete:
 		if m.deleteRune() {
-			v.dirty = true
+			edited = true
 		}
 	case tea.KeyEnter:
 		m.splitLine()
+		edited = true
+	}
+	if edited {
 		v.dirty = true
+		v.refreshMatches()
 	}
 	return m, nil
 }
@@ -612,14 +679,14 @@ func sanitizeDisplayRune(r rune) rune {
 }
 
 // renderViewerLine renders one line of the viewer/editor at full width
-// w, applying horizontal scroll and rendering the block cursor cell in
-// edit mode.
-func (m *model) renderViewerLine(raw string, w int, isCurLine, showCursor bool, col int) string {
+// w, applying horizontal scroll, search match highlighting, and the
+// block cursor cell in edit mode.
+func (m *model) renderViewerLine(lineIdx int, raw string, w int, isCurLine, showCursor bool, col int) string {
 	t := m.theme
 	v := m.viewer
 	runes := []rune(raw)
 	start := 0
-	if isCurLine && showCursor {
+	if isCurLine {
 		start = v.colOffset
 	}
 	if start > len(runes) {
@@ -631,12 +698,36 @@ func (m *model) renderViewerLine(raw string, w int, isCurLine, showCursor bool, 
 		rowStyle = t.ViewerCurLine
 	}
 
+	mStart, mEnd := viewerLineMatchRange(v.matches, lineIdx)
+	mPtr := mStart
+	matchStyleAt := func(runeIdx int) string {
+		for mPtr < mEnd && v.matches[mPtr].col+v.matches[mPtr].len <= runeIdx {
+			mPtr++
+		}
+		if mPtr < mEnd && runeIdx >= v.matches[mPtr].col && runeIdx < v.matches[mPtr].col+v.matches[mPtr].len {
+			if mPtr == v.matchIdx {
+				return t.ViewerCurMatch
+			}
+			return t.ViewerMatch
+		}
+		return rowStyle
+	}
+
 	var b strings.Builder
-	b.WriteString(rowStyle)
+	curStyle := rowStyle
+	b.WriteString(curStyle)
+	setStyle := func(st string) {
+		if st != curStyle {
+			b.WriteString(st)
+			curStyle = st
+		}
+	}
+
 	vis := 0
 	for i := start; i < len(runes) && vis < w; i++ {
 		r := runes[i]
 		isCell := isCurLine && showCursor && i == col
+		cellMatchStyle := matchStyleAt(i)
 		if r == '\t' {
 			// Render tab as up to 4 spaces (highlight first cell if cursor is on it).
 			spaces := 4
@@ -644,13 +735,14 @@ func (m *model) renderViewerLine(raw string, w int, isCurLine, showCursor bool, 
 				spaces = w - vis
 			}
 			if isCell {
-				b.WriteString(t.ViewerCurCell)
+				setStyle(t.ViewerCurCell)
 				b.WriteByte(' ')
-				b.WriteString(rowStyle)
 				if spaces > 1 {
+					setStyle(cellMatchStyle)
 					b.WriteString(strings.Repeat(" ", spaces-1))
 				}
 			} else {
+				setStyle(cellMatchStyle)
 				b.WriteString(strings.Repeat(" ", spaces))
 			}
 			vis += spaces
@@ -665,22 +757,21 @@ func (m *model) renderViewerLine(raw string, w int, isCurLine, showCursor bool, 
 			break
 		}
 		if isCell {
-			b.WriteString(t.ViewerCurCell)
-			b.WriteRune(dr)
-			b.WriteString(rowStyle)
+			setStyle(t.ViewerCurCell)
 		} else {
-			b.WriteRune(dr)
+			setStyle(cellMatchStyle)
 		}
+		b.WriteRune(dr)
 		vis += rw
 	}
 	// Cursor at end-of-line: draw a highlighted space block.
 	if isCurLine && showCursor && col >= len(runes) && vis < w {
-		b.WriteString(t.ViewerCurCell)
+		setStyle(t.ViewerCurCell)
 		b.WriteByte(' ')
-		b.WriteString(rowStyle)
 		vis++
 	}
 	if vis < w {
+		setStyle(rowStyle)
 		b.WriteString(strings.Repeat(" ", w-vis))
 	}
 	b.WriteString(sgrReset)
@@ -689,7 +780,7 @@ func (m *model) renderViewerLine(raw string, w int, isCurLine, showCursor bool, 
 
 // viewerView renders the full-screen DN viewer/editor:
 // row 0 = DN top status bar, rows 1..h-2 = themed file content,
-// row h-1 = DN F-key bar, plus composited Save Changes popup if active.
+// row h-1 = DN F-key bar, plus any active composited dialog.
 func (m *model) viewerView(w, h int) string {
 	v := m.viewer
 	if v == nil {
@@ -699,7 +790,19 @@ func (m *model) viewerView(w, h int) string {
 	ch := m.viewerContentHeight()
 	rows := make([]string, 0, h)
 
-	// Top info bar: path on left, mode/dirty/message/position on right.
+	// Top info bar: path on left, mode/dirty/search/message/position on right.
+	matchBadge := ""
+	if v.searchQuery != "" {
+		switch {
+		case len(v.matches) == 0:
+			matchBadge = "  [0/0]"
+		case v.matchIdx >= 0 && v.matchIdx < len(v.matches):
+			matchBadge = fmt.Sprintf("  [%d/%d]", v.matchIdx+1, len(v.matches))
+		default:
+			matchBadge = fmt.Sprintf("  [%d hits]", len(v.matches))
+		}
+	}
+
 	var suffix string
 	if m.message != "" {
 		suffix = "  [" + m.message + "] "
@@ -708,15 +811,15 @@ func (m *model) viewerView(w, h int) string {
 		if v.dirty {
 			dirty = " *"
 		}
-		suffix = fmt.Sprintf("  [Edit%s]  %s  Ln %d/%d Col %d ",
-			dirty, humanSize(v.fileSize), v.cursor+1, len(v.lines), m.cursorCol+1)
+		suffix = fmt.Sprintf("  [Edit%s]%s  %s  Ln %d/%d Col %d ",
+			dirty, matchBadge, humanSize(v.fileSize), v.cursor+1, len(v.lines), m.cursorCol+1)
 	} else {
 		pct := 100
 		if len(v.lines) > 1 {
 			pct = v.cursor * 100 / (len(v.lines) - 1)
 		}
-		suffix = fmt.Sprintf("  [view]  %s  Ln %d/%d (%d%%) ",
-			humanSize(v.fileSize), v.cursor+1, len(v.lines), pct)
+		suffix = fmt.Sprintf("  [view]%s  %s  Ln %d/%d (%d%%) ",
+			matchBadge, humanSize(v.fileSize), v.cursor+1, len(v.lines), pct)
 	}
 	sufW := runewidth.StringWidth(suffix)
 	tp := v.titlePath()
@@ -735,7 +838,7 @@ func (m *model) viewerView(w, h int) string {
 			rows = append(rows, t.ViewerBase+strings.Repeat(" ", w)+sgrReset)
 			continue
 		}
-		rows = append(rows, m.renderViewerLine(v.lines[idx], w, idx == v.cursor, v.rw, m.cursorCol))
+		rows = append(rows, m.renderViewerLine(idx, v.lines[idx], w, idx == v.cursor, v.rw, m.cursorCol))
 	}
 
 	// Bottom DN F-key bar.
@@ -745,10 +848,18 @@ func (m *model) viewerView(w, h int) string {
 	}
 	rows = append(rows, m.keyBarRow(w, slots))
 
-	// Composite the 3-way Save Changes DN dialog over the editor.
-	if v.confirm {
+	// Composite any active viewer dialog (Save Changes, Search, or Help).
+	switch {
+	case v.confirm:
 		savePop := v.saveConfirmPopup()
 		box, outerW := m.buildDialogPopup(savePop, w)
+		m.compositeBox(rows, box, outerW, w)
+	case v.search.open:
+		box, outerW, _ := m.buildViewerSearchDialogLayout(w)
+		m.compositeBox(rows, box, outerW, w)
+	case v.helpOpen:
+		helpPop := v.helpPopup()
+		box, outerW := m.buildDialogPopup(helpPop, w)
 		m.compositeBox(rows, box, outerW, w)
 	}
 

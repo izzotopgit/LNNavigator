@@ -86,8 +86,9 @@ type model struct {
 	menu *menuState
 
 	// full-screen file viewer/editor (F3/F4); nil when closed.
-	viewer    *viewer
-	cursorCol int // cursor column within the viewer's current line
+	viewer           *viewer
+	cursorCol        int // cursor column within the viewer's current line
+	lastViewerSearch viewerSearchHistory
 
 	// bottom command line & foreground shell execution (injectable for tests)
 	cmd       cmdLineState

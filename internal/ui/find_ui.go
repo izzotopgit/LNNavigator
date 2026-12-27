@@ -843,12 +843,18 @@ func (m *model) viewSelectedFindResult(f *findDialogState, rw bool) (tea.Model, 
 			f.statusMsg = "view: " + err.Error()
 			return m, nil
 		}
+		if res.matchLine > 0 && len(f.contentBuf) > 0 {
+			m.viewerSeedFindMatch(string(f.contentBuf), f.caseSensitive, res.matchLine)
+		}
 		f.statusMsg = ""
 		return m, nil
 	}
 	if err := m.openViewerFSFile(f.fs, f.remotePrefix, res.fullPath, rw, res.matchLine); err != nil {
 		f.statusMsg = "view: " + err.Error()
 		return m, nil
+	}
+	if res.matchLine > 0 && len(f.contentBuf) > 0 {
+		m.viewerSeedFindMatch(string(f.contentBuf), f.caseSensitive, res.matchLine)
 	}
 	f.statusMsg = ""
 	return m, nil
