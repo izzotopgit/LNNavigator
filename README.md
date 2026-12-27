@@ -44,6 +44,11 @@ An orthodox file manager for the terminal inspired by DOS Navigator
   supporting anonymous and authenticated logins, passive `EPSV`/`PASV`,
   `MLSD`/`LIST` parsing, bookmarks in `~/.config/lnn/ftp.json`, and OS keyring
   credential storage.
+- **Cloud storage via rclone** — Browse, view, edit, search, and transfer files
+  on Google Drive, iCloud Drive, Dropbox, OneDrive, S3, and 70+ other cloud
+  backends (`F9 -> Connections -> Cloud (rclone)`) over `rclone serve sftp
+  --stdio` (no FUSE mount or open ports), with built-in setup instructions and
+  interactive `rclone config` / re-auth launch.
 - **LAN browser & SMB2/SMB3 panels** — Passive mDNS/ARP/rDNS local network
   discovery (`F9 -> Connections -> Network -> Browse Local Network`) with
   opt-in `/24` SMB scan (`S`), full read/write SMB2/SMB3 share browsing, and
@@ -118,6 +123,9 @@ internal/ui/sshconfig.go   OpenSSH config parser, key scanner, lnn_config writer
 internal/ui/ssh_ui.go      SSH Quick Connect, host-key & password dialogs
 internal/ui/ftpconfig.go   FTP/FTPS bookmarks & OS keyring credential store
 internal/ui/ftpfs.go       pure-Go FTP/FTPS client & fileSystem VFS
+internal/ui/ftp_ui.go      FTP Quick Connect & interactive credentials dialogs
+internal/ui/cloud.go       rclone SFTP-stdio cloud bridge & remote parser
+internal/ui/cloud_ui.go    Connections -> Cloud menu, setup guide, rclone config runner
 internal/ui/ftp_ui.go      FTP Quick Connect & Credentials dialogs
 internal/ui/netbrowse.go   passive mDNS/ARP/rDNS & active /24 SMB LAN scanner
 internal/ui/smbconfig.go   SMB bookmarks & OS keyring credential store

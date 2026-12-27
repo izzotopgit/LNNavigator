@@ -116,14 +116,15 @@ var remoteConnSeq atomic.Uint64
 // using POSIX forward-slash paths.
 type remoteFS struct {
 	id         string
-	alias      string // display label (from Host alias or host/IP)
+	scheme     string // "sftp" (default) or "cloud" (rclone serve sftp --stdio)
+	alias      string // display label (from Host alias, host/IP, or rclone remote name)
 	host       string
 	user       string
 	port       int
 	homeDir    string // initial remote working directory
 	sshClient  *ssh.Client
 	sftpClient *sftp.Client
-	closers    []io.Closer // extra connections (agent socket, ProxyJump hops)
+	closers    []io.Closer // extra connections (agent socket, ProxyJump hops, child process)
 	saveWarn   string      // non-empty if connection succeeded but OS keyring save failed
 	closeOnce  sync.Once
 }
@@ -136,6 +137,7 @@ func newRemoteFS(alias, host, user string, port int, sshCli *ssh.Client, sftpCli
 	seq := remoteConnSeq.Add(1)
 	return &remoteFS{
 		id:         fmt.Sprintf("sftp:%d", seq),
+		scheme:     "sftp",
 		alias:      alias,
 		host:       host,
 		user:       user,
@@ -147,14 +149,38 @@ func newRemoteFS(alias, host, user string, port int, sshCli *ssh.Client, sftpCli
 	}
 }
 
-// displayPrefix returns the sftp:// header prefix shown in panel titles
-// and the status bar, e.g. "sftp://prod-web".
+func newCloudRemoteFS(alias string, sftpCli *sftp.Client, closers ...io.Closer) *remoteFS {
+	home := "/"
+	if wd, err := sftpCli.Getwd(); err == nil && wd != "" {
+		home = path.Clean(wd)
+	}
+	seq := remoteConnSeq.Add(1)
+	return &remoteFS{
+		id:         fmt.Sprintf("cloud:%d", seq),
+		scheme:     "cloud",
+		alias:      alias,
+		homeDir:    home,
+		sftpClient: sftpCli,
+		closers:    closers,
+	}
+}
+
+func (r *remoteFS) isCloud() bool {
+	return r != nil && r.scheme == "cloud"
+}
+
+// displayPrefix returns the scheme://alias header prefix shown in panel
+// titles and the status bar, e.g. "sftp://prod-web" or "cloud://gdrive".
 func (r *remoteFS) displayPrefix() string {
+	scheme := r.scheme
+	if scheme == "" {
+		scheme = "sftp"
+	}
 	name := r.alias
 	if name == "" {
 		name = r.host
 	}
-	return "sftp://" + name
+	return scheme + "://" + name
 }
 
 func (r *remoteFS) Close() error {
