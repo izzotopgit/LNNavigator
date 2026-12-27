@@ -1,0 +1,124 @@
+package ui
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	tea "github.com/charmbracelet/bubbletea"
+)
+
+func TestMenuF9OpenNavigateAndClose(t *testing.T) {
+	m := NewModel(t.TempDir()).(*model)
+	m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+
+	// F9 opens the top menu at group 0 (File), item 0 (View).
+	drive(m, keyType(tea.KeyF9))
+	if m.menu == nil || m.menu.barIdx != 0 || m.menu.itemIdx != 0 {
+		t.Fatalf("after F9 menu = %+v, want barIdx=0 itemIdx=0", m.menu)
+	}
+
+	// Render every top-level menu dropdown and verify exact 80-col width
+	// + Turbo Vision drop shadow on every row.
+	for g := range menuGroups {
+		lines := strings.Split(m.View(), "\n")
+		if len(lines) != 24 {
+			t.Fatalf("menu group %d view height = %d, want 24", g, len(lines))
+		}
+		for i, ln := range lines {
+			if vw := visWidth(ln); vw != 80 {
+				t.Errorf("menu group %d row %d width = %d, want 80:\n%q", g, i, vw, stripSGR(ln))
+			}
+		}
+		if !strings.Contains(m.View(), m.theme.Shadow) {
+			t.Errorf("menu group %d missing drop shadow", g)
+		}
+		drive(m, tea.KeyMsg{Type: tea.KeyRight})
+	}
+	// Wrapping around all groups returns to barIdx 0.
+	if m.menu.barIdx != 0 {
+		t.Fatalf("after cycling right barIdx = %d, want 0", m.menu.barIdx)
+	}
+
+	// Down skips separator rows inside File menu (View -> Edit -> [sep] -> Help).
+	drive(m, tea.KeyMsg{Type: tea.KeyDown}) // Edit (1)
+	drive(m, tea.KeyMsg{Type: tea.KeyDown}) // skips sep (2), lands on Help (3)
+	if m.menu.itemIdx != 3 {
+		t.Fatalf("itemIdx after skipping sep = %d, want 3 (Help)", m.menu.itemIdx)
+	}
+	// Up skips separator back to Edit (1).
+	drive(m, tea.KeyMsg{Type: tea.KeyUp})
+	if m.menu.itemIdx != 1 {
+		t.Fatalf("itemIdx after up skipping sep = %d, want 1 (Edit)", m.menu.itemIdx)
+	}
+
+	// F9 or Esc closes the menu.
+	drive(m, keyType(tea.KeyF9))
+	if m.menu != nil {
+		t.Fatal("second F9 did not close menu")
+	}
+	drive(m, keyType(tea.KeyF9))
+	drive(m, keyType(tea.KeyEsc))
+	if m.menu != nil {
+		t.Fatal("esc did not close menu")
+	}
+}
+
+func TestMenuExecutesPanelOpsAndOptions(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("hello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	m := NewModel(dir).(*model)
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 24})
+	selectEntry(t, m, "a.txt")
+
+	// 1) F9 -> Right (Panel) -> hotkey 'b' switches active panel to Brief (3-col).
+	drive(m, keyType(tea.KeyF9))
+	drive(m, tea.KeyMsg{Type: tea.KeyRight})
+	drive(m, keyRune('b'))
+	if m.menu != nil {
+		t.Fatal("menu should close after activating Brief")
+	}
+	if m.panels[0].viewMode != viewBrief {
+		t.Fatalf("viewMode = %d, want viewBrief", m.panels[0].viewMode)
+	}
+
+	// 2) F9 -> Left (wraps to Options) -> Down -> Enter selects Classic Blue theme.
+	drive(m, keyType(tea.KeyF9))
+	drive(m, tea.KeyMsg{Type: tea.KeyLeft})
+	if m.menu.barIdx != 4 {
+		t.Fatalf("after left from File barIdx = %d, want 4 (Options)", m.menu.barIdx)
+	}
+	// Check active theme checkmark appears on Classic Gray.
+	if !strings.Contains(stripSGR(m.View()), "• Theme: Classic Gray") {
+		t.Fatalf("Options menu missing checkmark on Classic Gray:\n%s", stripSGR(m.View()))
+	}
+	drive(m, tea.KeyMsg{Type: tea.KeyDown})
+	drive(m, tea.KeyMsg{Type: tea.KeyEnter})
+	if m.theme.Name != "Classic Blue" {
+		t.Fatalf("theme = %q, want Classic Blue", m.theme.Name)
+	}
+
+	// 3) F9 -> Ops -> hotkey 'k' opens Make Directory popup.
+	drive(m, keyType(tea.KeyF9))
+	drive(m, tea.KeyMsg{Type: tea.KeyRight}) // Panel
+	drive(m, tea.KeyMsg{Type: tea.KeyRight}) // Ops
+	drive(m, keyRune('k'))
+	if m.menu != nil {
+		t.Fatal("menu still open after Ops -> MkDir")
+	}
+	if m.pop == nil || m.pop.kind != popInput || m.pop.title != "Make Directory" {
+		t.Fatalf("pop = %+v, want Make Directory input popup", m.pop)
+	}
+	drive(m, keyType(tea.KeyEsc))
+
+	// 4) F9 -> File -> hotkey 'v' opens F3 viewer on a.txt.
+	drive(m, keyType(tea.KeyF9))
+	drive(m, keyRune('v'))
+	if m.viewer == nil || m.viewer.rw {
+		t.Fatalf("File -> View did not open read-only viewer")
+	}
+	drive(m, keyType(tea.KeyEsc))
+}

@@ -1,0 +1,985 @@
+// Package ui implements the terminal user interface for lnn.
+package ui
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"time"
+
+	tea "github.com/charmbracelet/bubbletea"
+)
+
+// Messages sent by background file operations.
+type opProgressMsg struct{ done, total int64 }
+type opConflictMsg struct {
+	info  conflictInfo
+	reply chan conflictAction
+}
+type opDoneMsg struct {
+	stats opStats
+	err   error
+}
+
+// model is the top-level Bubble Tea model: two panels, theme, modal
+// popups, full-screen viewer/editor, and background file operations.
+type model struct {
+	panels   [2]*panel
+	active   int
+	width    int
+	height   int
+	message  string
+	quitting bool
+
+	theme    Theme
+	themeIdx int
+	now      func() time.Time // clock source for top menu bar (injectable for tests)
+
+	// SSH configuration and dialer (injectable for tests)
+	sshDir   string
+	sshCreds smbCredStore
+	sshDial  func(ctx context.Context, sshDir string, req sshConnectRequest, cb sshConnectCallbacks) (*remoteFS, error)
+
+	// Network discovery & SMB configuration/dialer (injectable for tests)
+	smbConfigDir   string
+	smbCreds       smbCredStore
+	smbOpenSession smbOpenSessionFunc
+	netDiscover    netDiscoverFunc
+
+	// background file operation / SSH / SMB / LAN scan state
+	busy          bool
+	opLabel       string // "copying", "moving", "deleting", "connecting", "scanning"
+	opSubj        string // subject of the operation (entry name, host alias, scan scope)
+	opSelectAfter string // if non-empty, select this entry in active panel on success
+	opDoneN       int64
+	opTotalN      int64
+	opCh          chan tea.Msg
+	opCancel      context.CancelFunc
+	conflictReply chan conflictAction   // non-nil while worker is paused on File Exists dialog
+	hostKeyReply  chan bool             // non-nil while SSH dial is paused on Unknown Host Key dialog
+	passwordReply chan sshPasswordReply // non-nil while SSH dial is paused on Password dialog
+	smbCredsReply chan smbCredsReply    // non-nil while SMB dial is paused on SMB Credentials dialog
+
+	// modal popup state (DN-style floating dialogs); nil = none open.
+	pop     *popup
+	pending pendingOp
+
+	// top pull-down menu state (F9); nil when closed.
+	menu *menuState
+
+	// full-screen file viewer/editor (F3/F4); nil when closed.
+	viewer    *viewer
+	cursorCol int // cursor column within the viewer's current line
+}
+
+// NewModel builds the initial model with both panels starting in startDir.
+func NewModel(startDir string) tea.Model {
+	return NewModelWithDirs(startDir, startDir)
+}
+
+// NewModelWithDirs builds the initial model with distinct starting
+// directories for the left and right panels.
+func NewModelWithDirs(leftDir, rightDir string) tea.Model {
+	return &model{
+		panels:   [2]*panel{newPanel(leftDir), newPanel(rightDir)},
+		theme:    ThemeClassicGray,
+		themeIdx: 0,
+		now:      time.Now,
+	}
+}
+
+func (m *model) Init() tea.Cmd { return nil }
+
+// screenWidth / screenHeight return effective dimensions with 80x24
+// defaults so navigation and rendering agree even before WindowSizeMsg.
+func (m *model) screenWidth() int {
+	if m.width <= 0 {
+		return 80
+	}
+	return m.width
+}
+
+func (m *model) screenHeight() int {
+	if m.height <= 0 {
+		return 24
+	}
+	return m.height
+}
+
+// listHeight is how many entry rows fit inside each DN panel.
+// Row budget: 1 menu bar + 1 panel top border + 1 column header +
+// listHeight entries + 1 footer separator + 1 footer info +
+// 1 panel bottom border + 1 status bar + 1 F-key bar = height.
+func (m *model) listHeight() int {
+	h := m.screenHeight() - 8
+	if h < 1 {
+		h = 1
+	}
+	return h
+}
+
+func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		m.width, m.height = msg.Width, msg.Height
+		for _, p := range m.panels {
+			p.ensureVisible(m.listHeight())
+		}
+		return m, nil
+
+	case opProgressMsg:
+		if m.busy {
+			m.opDoneN, m.opTotalN = msg.done, msg.total
+			return m, m.waitOp()
+		}
+		return m, nil
+
+	case opConflictMsg:
+		if m.busy {
+			m.conflictReply = msg.reply
+			m.openConflictPopup(msg.info)
+			// Pause waitOp() until the user answers the conflict popup.
+			return m, nil
+		}
+		return m, nil
+
+	case opDoneMsg:
+		return m.finishOp(msg.stats, msg.err)
+
+	case sshHostKeyMsg:
+		if m.busy {
+			m.hostKeyReply = msg.reply
+			m.openHostKeyPopup(msg.info)
+			return m, nil
+		}
+		return m, nil
+
+	case sshPasswordMsg:
+		if m.busy {
+			m.passwordReply = msg.reply
+			m.openPasswordPopup(msg.title, msg.prompt, msg.canSave)
+			return m, nil
+		}
+		return m, nil
+
+	case sshConnectDoneMsg:
+		return m.finishSSHConnect(msg.remote, msg.err)
+
+	case netDiscoverDoneMsg:
+		return m.finishNetDiscover(msg.hosts, msg.active, msg.err)
+
+	case smbCredsPromptMsg:
+		if m.busy {
+			m.smbCredsReply = msg.reply
+			m.openSMBCredsPopup(msg.info)
+			return m, nil
+		}
+		return m, nil
+
+	case smbConnectDoneMsg:
+		return m.finishSMBConnect(msg.client, msg.err)
+
+	case smbMountDoneMsg:
+		return m.finishSMBMountShare(msg.share, msg.err)
+
+	case tea.KeyMsg:
+		// The viewer is modal: while open it swallows every key.
+		if m.viewer != nil {
+			return m.viewerKey(msg)
+		}
+		// A popup owns the keyboard while open.
+		if m.pop != nil {
+			return m.popupKey(msg)
+		}
+		// The F9 pull-down top menu owns the keyboard while open.
+		if m.menu != nil {
+			return m.menuKey(msg)
+		}
+		// While a file operation or SSH connect runs, only cancel/quit get through.
+		if m.busy {
+			switch msg.String() {
+			case "esc":
+				m.cancelOp()
+			case "q", "f10", "ctrl+c":
+				m.cancelOp()
+				m.closeAllRemotes()
+				m.quitting = true
+				return m, tea.Quit
+			}
+			return m, nil
+		}
+		// DN-style quick find: Alt+<char> type-ahead search on the
+		// active panel. Handled before the String() switch so any
+		// character works.
+		if msg.Alt && msg.Type == tea.KeyRunes && len(msg.Runes) > 0 {
+			p := m.panels[m.active]
+			if p.quickFind(msg.Runes[0]) {
+				p.ensureVisible(m.listHeight())
+				m.message = ""
+			} else {
+				m.message = "no match: " + string(msg.Runes[0])
+			}
+			return m, nil
+		}
+		switch msg.String() {
+		case "q", "esc", "f10", "ctrl+c":
+			m.closeAllRemotes()
+			m.quitting = true
+			return m, tea.Quit
+
+		case "tab":
+			m.active = 1 - m.active
+			return m, nil
+
+		case "up", "k":
+			m.panels[m.active].move(-1, m.listHeight())
+			return m, nil
+
+		case "down", "j":
+			m.panels[m.active].move(1, m.listHeight())
+			return m, nil
+
+		case "left":
+			p := m.panels[m.active]
+			if p.viewMode == viewBrief {
+				p.move(-m.listHeight(), m.listHeight())
+			}
+			return m, nil
+
+		case "right":
+			p := m.panels[m.active]
+			if p.viewMode == viewBrief {
+				p.move(m.listHeight(), m.listHeight())
+			}
+			return m, nil
+
+		case "pgup":
+			p := m.panels[m.active]
+			lh := m.listHeight()
+			p.move(-p.pageSize(lh), lh)
+			return m, nil
+
+		case "pgdown", " ":
+			p := m.panels[m.active]
+			lh := m.listHeight()
+			p.move(p.pageSize(lh), lh)
+			return m, nil
+
+		case "g", "home":
+			m.panels[m.active].jumpTop()
+			return m, nil
+
+		case "G", "end":
+			m.panels[m.active].jumpBottom(m.listHeight())
+			return m, nil
+
+		case "enter", "l":
+			p := m.panels[m.active]
+			if p.netBrowse {
+				if p.cursor < 0 || p.cursor >= len(p.entries) {
+					return m, nil
+				}
+				e := p.entries[p.cursor]
+				if e.isParent {
+					m.exitNetworkToLocal(p)
+					m.message = ""
+					return m, nil
+				}
+				if e.netHost != nil {
+					h := *e.netHost
+					return m, m.startSMBConnect(smbDialRequest{
+						Alias:      h.preferredAlias(),
+						Host:       h.IP,
+						Candidates: []string{h.IP, h.LocalName, h.DNSName},
+						FromNet:    true,
+					})
+				}
+				return m, nil
+			}
+			if p.isSMBShares() {
+				if p.cursor < 0 || p.cursor >= len(p.entries) {
+					return m, nil
+				}
+				e := p.entries[p.cursor]
+				if e.isParent {
+					m.returnFromSMBShares(p)
+					return m, nil
+				}
+				return m, m.startSMBMountShare(e.name)
+			}
+			wasDir := p.cursor >= 0 && p.cursor < len(p.entries) && p.entries[p.cursor].isDir
+			if np, err := p.chdir(m.listHeight()); err != nil {
+				m.message = err.Error()
+				if wasDir || p.isSMB() {
+					title := "Directory Error"
+					if p.isSMB() {
+						title = "SMB Error"
+					} else if p.remote != nil {
+						title = "SFTP Error"
+					}
+					m.openErrorPopup(title, err.Error())
+				}
+			} else if np != "" {
+				m.message = ""
+			} else if p.cursor < len(p.entries) {
+				m.message = "not a directory: " + p.entries[p.cursor].name
+			}
+			return m, nil
+
+		case "backspace", "h":
+			p := m.panels[m.active]
+			if p.netBrowse {
+				m.exitNetworkToLocal(p)
+				m.message = ""
+				return m, nil
+			}
+			if p.isSMBShares() {
+				m.returnFromSMBShares(p)
+				return m, nil
+			}
+			p.chdirUp(m.listHeight())
+			m.message = ""
+			return m, nil
+
+		case "S":
+			if m.panels[m.active].netBrowse {
+				return m, m.startNetDiscover(true)
+			}
+			return m, nil
+
+		case "r", "ctrl+r":
+			if m.panels[m.active].netBrowse {
+				return m, m.startNetDiscover(false)
+			}
+			return m, nil
+
+		case "[", "]":
+			m.histNav(msg.String() == "[")
+			return m, nil
+
+		case "s":
+			m.cycleSort()
+			return m, nil
+
+		case "v":
+			m.cycleViewMode()
+			return m, nil
+
+		case "a":
+			m.toggleAttr()
+			return m, nil
+
+		case "f1":
+			m.openHelpPopup()
+			return m, nil
+
+		case "f2":
+			m.cycleSort()
+			return m, nil
+
+		case "f3":
+			return m.openViewer(false)
+
+		case "f4":
+			return m.openViewer(true)
+
+		case "f5":
+			return m, m.startCopy()
+
+		case "f6":
+			return m.startMove()
+
+		case "f7":
+			return m.startMkdir()
+
+		case "f8":
+			return m.startDelete()
+
+		case "f9":
+			m.openMenu(0)
+			return m, nil
+		}
+	}
+	return m, nil
+}
+
+// setViewMode switches the active panel to a specific view mode.
+func (m *model) setViewMode(mode int) {
+	p := m.panels[m.active]
+	p.viewMode = mode
+	p.ensureVisible(m.listHeight())
+	m.message = "view: " + viewModeNames[p.viewMode]
+}
+
+// cycleViewMode cycles the active panel between:
+// detailed (default: Name │ Size │ Date [│ Attr]),
+// detailed+ext (classic DN with responsive Ext column), and
+// brief (DN 3-column files-only: Name │ Name │ Name).
+func (m *model) cycleViewMode() {
+	p := m.panels[m.active]
+	m.setViewMode((p.viewMode + 1) % len(viewModeNames))
+}
+
+// toggleAttr shows or hides the POSIX file attributes column (Attr) on
+// the active panel (appears automatically whenever panel width allows).
+func (m *model) toggleAttr() {
+	p := m.panels[m.active]
+	p.showAttr = !p.showAttr
+	if p.showAttr {
+		m.message = "attributes column: on"
+	} else {
+		m.message = "attributes column: off"
+	}
+}
+
+// setTheme selects a built-in DN palette by index.
+func (m *model) setTheme(idx int) {
+	if idx < 0 || idx >= len(builtinThemes) {
+		return
+	}
+	m.themeIdx = idx
+	m.theme = builtinThemes[idx]
+	m.message = "theme: " + m.theme.Name
+}
+
+// cycleTheme switches between built-in palettes (Classic Gray default, Classic Blue).
+func (m *model) cycleTheme() {
+	m.setTheme((m.themeIdx + 1) % len(builtinThemes))
+}
+
+// histNav walks the active panel's directory history.
+func (m *model) histNav(back bool) {
+	p := m.panels[m.active]
+	var moved bool
+	if back {
+		moved = p.histBack()
+	} else {
+		moved = p.histFwd()
+	}
+	if moved {
+		m.message = ""
+	} else if back {
+		m.message = "no earlier location"
+	} else {
+		m.message = "no later location"
+	}
+}
+
+// setSortMode sets the active panel's sort mode, re-sorting while
+// keeping the cursor on the same entry.
+func (m *model) setSortMode(mode int) {
+	p := m.panels[m.active]
+	keep := ""
+	if p.cursor >= 0 && p.cursor < len(p.entries) {
+		keep = p.entries[p.cursor].name
+	}
+	p.sortMode = mode
+	sortEntries(p.entries, p.sortMode)
+	p.cursor = 0
+	p.offset = 0
+	if keep != "" {
+		for i, e := range p.entries {
+			if e.name == keep {
+				p.cursor = i
+				break
+			}
+		}
+		p.ensureVisible(m.listHeight())
+	}
+	m.message = "sort: " + sortModeNames[p.sortMode]
+}
+
+// cycleSort advances the active panel to the next sort mode.
+func (m *model) cycleSort() {
+	p := m.panels[m.active]
+	m.setSortMode((p.sortMode + 1) % len(sortModeNames))
+}
+
+// currentTarget returns the entry under the cursor of the active panel.
+// Synthetic ".." rows and directory read error rows are not valid targets.
+func (m *model) currentTarget() (entry, bool) {
+	p := m.panels[m.active]
+	if p.cursor < 0 || p.cursor >= len(p.entries) {
+		return entry{}, false
+	}
+	e := p.entries[p.cursor]
+	if e.isParent || strings.HasPrefix(e.name, "error: ") {
+		return entry{}, false
+	}
+	return e, true
+}
+
+// startCopy (F5) opens DN's Copy (or Extract) dialog pre-filled with
+// the opposite panel's directory (or the entry's own name when both
+// panels show the same directory on the same filesystem, allowing
+// in-place duplication). Works across local and remote SFTP panels.
+func (m *model) startCopy() tea.Cmd {
+	p := m.panels[m.active]
+	if p.isVirtualBrowser() {
+		if p.netBrowse {
+			m.message = "press Enter to connect via SMB first"
+		} else {
+			m.message = "enter an SMB share first"
+		}
+		return nil
+	}
+	e, ok := m.currentTarget()
+	if !ok {
+		m.message = "nothing to copy"
+		return nil
+	}
+	other := m.panels[1-m.active]
+	if other.inArchive() {
+		m.message = "destination archive is read-only"
+		return nil
+	}
+	if other.isVirtualBrowser() {
+		m.message = "cannot copy into network/share list"
+		return nil
+	}
+	dstFS := other.fs()
+	dstLabel := other.remotePrefix()
+	if p.inArchive() {
+		inner := joinInner(p.archDir, e.name)
+		m.openCopyMoveDialog("extract", inner, other.path, e.name, other.path, dstLabel)
+		m.pending.srcFS = hostFS
+		m.pending.dstFS = dstFS
+		m.pending.dstDir = other.path
+		m.pending.archive = p.archive
+		m.pending.archInner = inner
+		return nil
+	}
+	srcFS := p.fs()
+	src := srcFS.Join(p.path, e.name)
+	sameFS := srcFS.ID() == dstFS.ID()
+	prefill := other.path
+	if sameFS && srcFS.Clean(other.path) == srcFS.Clean(p.path) {
+		prefill = e.name
+		dstLabel = ""
+	} else if sameFS && e.isDir && srcFS.IsSubpath(src, dstFS.Join(other.path, e.name)) {
+		m.message = "cannot copy directory into itself"
+		return nil
+	}
+	if !sameFS && !other.isRemote() && p.isRemote() {
+		dstLabel = "local"
+	}
+	m.openCopyMoveDialog("copy", src, p.path, e.name, prefill, dstLabel)
+	m.pending.srcFS = srcFS
+	m.pending.dstFS = dstFS
+	m.pending.dstDir = other.path
+	return nil
+}
+
+// startMove (F6) opens DN's Rename / Move dialog pre-filled with the
+// opposite panel's directory (or the entry's own name when both panels
+// show the same directory on the same filesystem for in-place rename).
+// Works across local and remote SFTP panels.
+func (m *model) startMove() (tea.Model, tea.Cmd) {
+	p := m.panels[m.active]
+	if p.isVirtualBrowser() {
+		if p.netBrowse {
+			m.message = "press Enter to connect via SMB first"
+		} else {
+			m.message = "enter an SMB share first"
+		}
+		return m, nil
+	}
+	e, ok := m.currentTarget()
+	if !ok {
+		m.message = "nothing to move"
+		return m, nil
+	}
+	other := m.panels[1-m.active]
+	if p.inArchive() || other.inArchive() {
+		m.message = "archive is read-only (use F5 to extract)"
+		return m, nil
+	}
+	if other.isVirtualBrowser() {
+		m.message = "cannot move into network/share list"
+		return m, nil
+	}
+	srcFS := p.fs()
+	dstFS := other.fs()
+	src := srcFS.Join(p.path, e.name)
+	sameFS := srcFS.ID() == dstFS.ID()
+	dstLabel := other.remotePrefix()
+	prefill := other.path
+	if sameFS && srcFS.Clean(other.path) == srcFS.Clean(p.path) {
+		prefill = e.name
+		dstLabel = ""
+	} else if sameFS && e.isDir && srcFS.IsSubpath(src, dstFS.Join(other.path, e.name)) {
+		m.message = "cannot move directory into itself"
+		return m, nil
+	}
+	if !sameFS && !other.isRemote() && p.isRemote() {
+		dstLabel = "local"
+	}
+	m.openCopyMoveDialog("move", src, p.path, e.name, prefill, dstLabel)
+	m.pending.srcFS = srcFS
+	m.pending.dstFS = dstFS
+	m.pending.dstDir = other.path
+	return m, nil
+}
+
+// resolveCopyMoveDst resolves the user-entered local destination path
+// from DN's Copy/Move dialog.
+func resolveCopyMoveDst(src, srcDir, raw string) string {
+	return resolveCopyMoveDstFS(hostFS, hostFS, src, srcDir, srcDir, raw)
+}
+
+// resolveCopyMoveDstFS resolves the destination path on dstFS. Relative
+// paths resolve against srcDir on the same filesystem, or dstDir when
+// copying/moving across different filesystems (e.g. local <-> SFTP).
+func resolveCopyMoveDstFS(srcFS, dstFS fileSystem, src, srcDir, dstDir, raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	if srcFS == nil {
+		srcFS = hostFS
+	}
+	if dstFS == nil {
+		dstFS = hostFS
+	}
+	trailingSep := strings.HasSuffix(raw, "/") || (dstFS.ID() == hostFS.ID() && strings.HasSuffix(raw, string(filepath.Separator)))
+	target := raw
+	if !dstFS.IsAbs(target) {
+		base := srcDir
+		if srcFS.ID() != dstFS.ID() && dstDir != "" {
+			base = dstDir
+		}
+		target = dstFS.Join(base, target)
+	}
+	target = dstFS.Clean(target)
+	baseName := srcFS.Base(src)
+	if trailingSep {
+		return dstFS.Join(target, baseName)
+	}
+	samePath := srcFS.ID() == dstFS.ID() && dstFS.Clean(target) == srcFS.Clean(src)
+	if info, err := dstFS.Stat(target); err == nil && info.IsDir() && !samePath {
+		return dstFS.Join(target, baseName)
+	}
+	return target
+}
+
+// commitCopyMoveDialog launches the background copy, extract, or move
+// using the destination and overwrite mode selected in DN's dialog.
+func (m *model) commitCopyMoveDialog(p *popup, pend pendingOp) (tea.Model, tea.Cmd) {
+	mode := overwriteMode(p.radio)
+	srcFS := pend.srcFS
+	if srcFS == nil {
+		srcFS = hostFS
+	}
+	dstFS := pend.dstFS
+	if dstFS == nil {
+		dstFS = hostFS
+	}
+
+	if pend.kind == "extract" {
+		dst := resolveCopyMoveDstFS(hostFS, dstFS, pend.name, pend.srcDir, pend.dstDir, string(p.buf))
+		if dst == "" {
+			m.message = ""
+			return m, nil
+		}
+		m.opSelectAfter = ""
+		return m, m.startOp("extracting", pend.name, func(ctx context.Context, rep reporter, ask conflictResolver) (opStats, error) {
+			return extractArchiveToFS(ctx, pend.archive, pend.archInner, dstFS, dst, copyOpts{mode: mode, rep: rep, onConflict: ask})
+		})
+	}
+
+	dst := resolveCopyMoveDstFS(srcFS, dstFS, pend.src, pend.srcDir, pend.dstDir, string(p.buf))
+	if dst == "" {
+		m.message = ""
+		return m, nil
+	}
+	sameFS := srcFS.ID() == dstFS.ID()
+	if sameFS && srcFS.Clean(dst) == srcFS.Clean(pend.src) {
+		m.message = "source and destination are the same"
+		return m, nil
+	}
+	if sameFS {
+		if info, err := srcFS.Lstat(pend.src); err == nil && info.IsDir() && srcFS.IsSubpath(pend.src, dst) {
+			if pend.kind == "copy" {
+				m.message = "cannot copy directory into itself"
+			} else {
+				m.message = "cannot move directory into itself"
+			}
+			return m, nil
+		}
+	}
+
+	// If the destination lands in the active panel (in-place rename or
+	// duplicate), follow the new entry name with the cursor on success.
+	selectAfter := ""
+	activeFS := m.panels[m.active].fs()
+	if dstFS.ID() == activeFS.ID() && dstFS.Clean(dstFS.Dir(dst)) == activeFS.Clean(m.panels[m.active].path) {
+		selectAfter = dstFS.Base(dst)
+	}
+
+	if pend.kind == "copy" {
+		m.opSelectAfter = selectAfter
+		return m, m.startOp("copying", pend.name, func(ctx context.Context, rep reporter, ask conflictResolver) (opStats, error) {
+			return copyBetween(ctx, srcFS, pend.src, dstFS, dst, copyOpts{mode: mode, rep: rep, onConflict: ask})
+		})
+	}
+	m.opSelectAfter = selectAfter
+	return m, m.startOp("moving", pend.name, func(ctx context.Context, rep reporter, ask conflictResolver) (opStats, error) {
+		return moveBetween(ctx, srcFS, pend.src, dstFS, dst, copyOpts{mode: mode, rep: rep, onConflict: ask})
+	})
+}
+
+// replyConflict delivers the user's File Exists choice to the paused
+// background worker and resumes listening on opCh.
+func (m *model) replyConflict(act conflictAction) (tea.Model, tea.Cmd) {
+	reply := m.conflictReply
+	m.conflictReply = nil
+	if act == actCancel {
+		m.cancelOp()
+	}
+	if reply != nil {
+		// reply is buffered (cap 1), so sending never blocks Update.
+		select {
+		case reply <- act:
+		default:
+		}
+	}
+	if m.busy && m.opCh != nil {
+		return m, m.waitOp()
+	}
+	return m, nil
+}
+
+// startMkdir (F7) prompts for a new directory name in the active panel.
+func (m *model) startMkdir() (tea.Model, tea.Cmd) {
+	p := m.panels[m.active]
+	if p.inArchive() {
+		m.message = "archive is read-only"
+		return m, nil
+	}
+	if p.isVirtualBrowser() {
+		m.message = "cannot create directory here"
+		return m, nil
+	}
+	m.openInputPopup("Make Directory", "Create directory:", "")
+	m.pending = pendingOp{kind: "mkdir"}
+	return m, nil
+}
+
+// startDelete (F8) raises a red DN danger dialog confirming deletion
+// (safe default: No).
+func (m *model) startDelete() (tea.Model, tea.Cmd) {
+	p := m.panels[m.active]
+	if p.inArchive() {
+		m.message = "archive is read-only"
+		return m, nil
+	}
+	if p.isVirtualBrowser() {
+		m.message = "cannot delete from network/share list"
+		return m, nil
+	}
+	e, ok := m.currentTarget()
+	if !ok {
+		m.message = "nothing to delete"
+		return m, nil
+	}
+	fsys := p.fs()
+	m.openButtonsPopup(
+		"Delete",
+		fmt.Sprintf("Do you really want to delete %q?", e.name),
+		[]string{"Yes", "No"},
+		1,
+		true,
+	)
+	m.pending = pendingOp{kind: "delete", srcFS: fsys, src: fsys.Join(p.path, e.name), name: e.name}
+	return m, nil
+}
+
+// commitMkdir finalises the mkdir input popup on either local or remote panels.
+func (m *model) commitMkdir(p *popup) (tea.Model, tea.Cmd) {
+	name := strings.TrimSpace(string(p.buf))
+	if name == "" {
+		return m, nil
+	}
+	ap := m.panels[m.active]
+	fsys := ap.fs()
+	target := fsys.Join(ap.path, name)
+	if err := fsys.Mkdir(target, 0o755); err != nil {
+		m.message = "mkdir: " + err.Error()
+		if ap.isSMB() {
+			m.openErrorPopup("SMB Error", "mkdir: "+err.Error())
+		}
+	} else {
+		m.message = "created " + name + "/"
+		ap.reloadSelect(name, false)
+		ap.ensureVisible(m.listHeight())
+		// Refresh opposite panel too if it shows the same FS and directory.
+		other := m.panels[1-m.active]
+		if other.fs().ID() == fsys.ID() && other.fs().Clean(other.path) == fsys.Clean(ap.path) {
+			other.reload()
+			other.ensureVisible(m.listHeight())
+		}
+	}
+	return m, nil
+}
+
+// startDeleteOp removes src on srcFS in the background.
+func (m *model) startDeleteOp(srcFS fileSystem, src string) (tea.Model, tea.Cmd) {
+	if srcFS == nil {
+		srcFS = hostFS
+	}
+	return m, m.startOp("deleting", srcFS.Base(src), func(ctx context.Context, _ reporter, _ conflictResolver) (opStats, error) {
+		return opStats{}, removeBetween(ctx, srcFS, src)
+	})
+}
+
+// startOp runs fn on a background goroutine and wires progress,
+// interactive conflict prompts, and completion back into the model
+// as Bubble Tea messages.
+func (m *model) startOp(label, subj string, fn opFunc) tea.Cmd {
+	if m.busy {
+		return nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	ch := make(chan tea.Msg, 8)
+	m.busy = true
+	m.opLabel = label
+	m.opSubj = subj
+	m.opDoneN, m.opTotalN = 0, 0
+	m.opCh = ch
+	m.opCancel = cancel
+	m.conflictReply = nil
+
+	go func() {
+		rep := func(done, total int64) error {
+			select {
+			case ch <- opProgressMsg{done: done, total: total}:
+				return ctx.Err()
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		ask := func(ctx context.Context, info conflictInfo) (conflictAction, error) {
+			reply := make(chan conflictAction, 1)
+			select {
+			case ch <- opConflictMsg{info: info, reply: reply}:
+			case <-ctx.Done():
+				return actCancel, ctx.Err()
+			}
+			select {
+			case act := <-reply:
+				return act, nil
+			case <-ctx.Done():
+				return actCancel, ctx.Err()
+			}
+		}
+		stats, err := fn(ctx, rep, ask)
+		ch <- opDoneMsg{stats: stats, err: err}
+		close(ch)
+	}()
+	return m.waitOp()
+}
+
+// finishOp clears the busy state after an operation and refreshes panels.
+func (m *model) finishOp(stats opStats, err error) (tea.Model, tea.Cmd) {
+	label, subj, selectAfter := m.opLabel, m.opSubj, m.opSelectAfter
+	m.busy = false
+	m.opCh = nil
+	m.opCancel = nil
+	m.conflictReply = nil
+	m.opLabel, m.opSubj, m.opSelectAfter = "", "", ""
+	m.opDoneN, m.opTotalN = 0, 0
+
+	for i, p := range m.panels {
+		if i == m.active && err == nil && selectAfter != "" && (stats.copied > 0 || stats.appended > 0) {
+			p.reloadSelect(selectAfter, false)
+		} else {
+			p.reload()
+		}
+		p.ensureVisible(m.listHeight())
+	}
+
+	switch {
+	case err == nil:
+		m.message = formatOpSummary(label, subj, stats)
+	case errors.Is(err, context.Canceled):
+		m.message = "cancelled"
+	default:
+		m.message = "error: " + err.Error()
+		if m.panels[0].isSMB() || m.panels[1].isSMB() {
+			m.openErrorPopup("SMB Error", err.Error())
+		}
+	}
+	return m, nil
+}
+
+// formatOpSummary builds the status bar message after a successful op.
+func formatOpSummary(label, subj string, stats opStats) string {
+	past := map[string]string{
+		"copying":    "copied",
+		"moving":     "moved",
+		"deleting":   "deleted",
+		"extracting": "extracted",
+	}[label]
+	if past == "" {
+		past = "done"
+	}
+	if stats.skipped == 0 && stats.appended == 0 {
+		return past + ": " + subj
+	}
+	if stats.copied == 0 && stats.appended == 0 && stats.skipped > 0 {
+		return "skipped: " + subj
+	}
+	if stats.copied == 0 && stats.skipped == 0 && stats.appended > 0 {
+		return "appended: " + subj
+	}
+	var parts []string
+	if stats.copied > 0 {
+		parts = append(parts, fmt.Sprintf("%d %s", stats.copied, past))
+	}
+	if stats.appended > 0 {
+		parts = append(parts, fmt.Sprintf("%d appended", stats.appended))
+	}
+	if stats.skipped > 0 {
+		parts = append(parts, fmt.Sprintf("%d skipped", stats.skipped))
+	}
+	return fmt.Sprintf("%s: %s (%s)", past, subj, strings.Join(parts, ", "))
+}
+
+// cancelOp requests cancellation of the running file operation.
+func (m *model) cancelOp() {
+	if m.opCancel != nil {
+		m.opCancel()
+	}
+}
+
+// waitOp returns a command that blocks until the next message from the
+// running operation arrives.
+func (m *model) waitOp() tea.Cmd {
+	ch := m.opCh
+	return func() tea.Msg {
+		msg, ok := <-ch
+		if !ok {
+			return nil
+		}
+		return msg
+	}
+}
+
+// progressText describes the running operation for the status bar.
+func (m *model) progressText() string {
+	if m.opTotalN > 0 {
+		pct := float64(m.opDoneN) / float64(m.opTotalN) * 100
+		if m.opLabel == "scanning" {
+			return fmt.Sprintf("%s %s: %d / %d (%.0f%%)", m.opLabel, m.opSubj,
+				m.opDoneN, m.opTotalN, pct)
+		}
+		return fmt.Sprintf("%s %s: %s / %s (%.0f%%)", m.opLabel, m.opSubj,
+			humanSize(m.opDoneN), humanSize(m.opTotalN), pct)
+	}
+	if m.opDoneN > 0 {
+		return fmt.Sprintf("%s %s: %s", m.opLabel, m.opSubj, humanSize(m.opDoneN))
+	}
+	return fmt.Sprintf("%s %s…", m.opLabel, m.opSubj)
+}

@@ -1,0 +1,851 @@
+package ui
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+)
+
+// overwriteMode defines how copy/move operations handle existing
+// destination files (matching classic DOS Navigator's Copy/Move dialog).
+type overwriteMode int
+
+const (
+	owAsk       overwriteMode = iota // Prompt interactively on each conflict
+	owOverwrite                      // Overwrite all existing files
+	owSkip                           // Skip all existing files
+	owRefresh                        // Overwrite only if source is newer than destination
+	owAppend                         // Append source contents to existing destination files
+)
+
+// conflictAction is the user's answer to a single File Exists prompt.
+type conflictAction int
+
+const (
+	actOverwrite    conflictAction = iota // Overwrite this file
+	actOverwriteAll                       // Overwrite this and all remaining conflicts
+	actSkip                               // Skip this file
+	actSkipAll                            // Skip this and all remaining conflicts
+	actAppend                             // Append source bytes to this destination file
+	actRefresh                            // Refresh (overwrite if newer) this and remaining
+	actCancel                             // Abort the entire operation
+)
+
+// conflictInfo describes a single source-vs-destination collision so
+// the UI can display DN's comparison dialog (size + modification time).
+type conflictInfo struct {
+	srcPath   string
+	dstPath   string
+	relName   string
+	srcSize   int64
+	srcTime   time.Time
+	dstSize   int64
+	dstTime   time.Time
+	isSymlink bool
+}
+
+// conflictResolver is called from a background file operation when
+// mode == owAsk and a destination entry already exists. Returning an
+// error (such as context.Canceled) aborts the operation.
+type conflictResolver func(ctx context.Context, info conflictInfo) (conflictAction, error)
+
+// opStats summarizes how many items were written, skipped, or appended.
+type opStats struct {
+	copied   int
+	skipped  int
+	appended int
+}
+
+// copyOpts configures copy/move operations.
+type copyOpts struct {
+	mode       overwriteMode
+	rep        reporter
+	onConflict conflictResolver
+}
+
+// reporter receives progress updates from a file operation:
+// done bytes so far and the estimated total. Returning a non-nil
+// error aborts the operation.
+type reporter func(done, total int64) error
+
+// opFunc is a background file operation. It must honour ctx for
+// cancellation, report progress via rep, and resolve interactive
+// overwrite conflicts via ask.
+type opFunc func(ctx context.Context, rep reporter, ask conflictResolver) (opStats, error)
+
+// isSubpath reports whether dst is equal to src or lies inside src on
+// the local host filesystem.
+func isSubpath(src, dst string) bool {
+	s := filepath.Clean(src)
+	d := filepath.Clean(dst)
+	if s == d {
+		return true
+	}
+	if !strings.HasSuffix(s, string(filepath.Separator)) {
+		s += string(filepath.Separator)
+	}
+	return strings.HasPrefix(d, s)
+}
+
+// isSameEntry reports whether src and dst refer to the exact same path
+// or local filesystem inode.
+func isSameEntry(src, dst string, srcInfo, dstInfo os.FileInfo) bool {
+	if filepath.Clean(src) == filepath.Clean(dst) {
+		return true
+	}
+	if srcInfo != nil && dstInfo != nil && os.SameFile(srcInfo, dstInfo) {
+		return true
+	}
+	return false
+}
+
+// copyTree copies local src (a file, symlink, or directory tree) to
+// local dst, unconditionally overwriting existing destination files.
+func copyTree(ctx context.Context, src, dst string, rep reporter) error {
+	_, err := copyBetween(ctx, hostFS, src, hostFS, dst, copyOpts{mode: owOverwrite, rep: rep})
+	return err
+}
+
+// copyTreeWithOpts copies local src to local dst applying the requested
+// overwrite policy.
+func copyTreeWithOpts(ctx context.Context, src, dst string, opts copyOpts) (opStats, error) {
+	return copyBetween(ctx, hostFS, src, hostFS, dst, opts)
+}
+
+// copyBetween copies src on srcFS to dst on dstFS (local↔local,
+// local↔remote, or remote↔remote) applying the requested overwrite
+// policy (Ask / Overwrite / Skip / Refresh / Append) to every file.
+func copyBetween(ctx context.Context, srcFS fileSystem, src string, dstFS fileSystem, dst string, opts copyOpts) (opStats, error) {
+	info, err := srcFS.Lstat(src)
+	if err != nil {
+		return opStats{}, err
+	}
+	sameFS := srcFS.ID() == dstFS.ID()
+	if sameFS && info.IsDir() && srcFS.IsSubpath(src, dst) {
+		return opStats{}, fmt.Errorf("cannot copy directory into itself: %s", srcFS.Base(src))
+	}
+	dstInfo, dstErr := dstFS.Lstat(dst)
+	if dstErr == nil && sameFS && srcFS.SameFile(src, dst, info, dstInfo) {
+		return opStats{}, fmt.Errorf("source and destination are the same: %s", srcFS.Base(src))
+	}
+	if dstErr == nil {
+		if info.IsDir() && !dstInfo.IsDir() {
+			return opStats{}, fmt.Errorf("cannot overwrite non-directory %q with directory", dstFS.Base(dst))
+		}
+		if !info.IsDir() && dstInfo.IsDir() {
+			return opStats{}, fmt.Errorf("cannot overwrite directory %q with file", dstFS.Base(dst))
+		}
+	} else if !errors.Is(dstErr, os.ErrNotExist) {
+		return opStats{}, dstErr
+	}
+
+	c := &copier{
+		srcFS:      srcFS,
+		dstFS:      dstFS,
+		mode:       opts.mode,
+		rep:        opts.rep,
+		onConflict: opts.onConflict,
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		err = c.copySymlink(ctx, src, dst, srcFS.Base(src), info)
+		return c.stats, err
+	}
+	if !info.IsDir() {
+		c.total = info.Size()
+		err = c.copyFile(ctx, src, dst, srcFS.Base(src), info)
+		return c.stats, err
+	}
+	c.total = totalSizeFS(ctx, srcFS, src)
+	err = c.copyDir(ctx, src, dst, "")
+	return c.stats, err
+}
+
+// moveTree moves local src to local dst, overwriting existing files.
+func moveTree(ctx context.Context, src, dst string, rep reporter) error {
+	_, err := moveBetween(ctx, hostFS, src, hostFS, dst, copyOpts{mode: owOverwrite, rep: rep})
+	return err
+}
+
+// moveTreeWithOpts moves local src to local dst applying the requested
+// overwrite policy.
+func moveTreeWithOpts(ctx context.Context, src, dst string, opts copyOpts) (opStats, error) {
+	return moveBetween(ctx, hostFS, src, hostFS, dst, opts)
+}
+
+// moveBetween moves src on srcFS to dst on dstFS. Same-filesystem moves
+// use atomic Rename whenever safe; cross-FS moves (local↔remote or
+// EXDEV) and directory merges proceed per-file and preserve any skipped
+// source entries.
+func moveBetween(ctx context.Context, srcFS fileSystem, src string, dstFS fileSystem, dst string, opts copyOpts) (opStats, error) {
+	info, err := srcFS.Lstat(src)
+	if err != nil {
+		return opStats{}, err
+	}
+	sameFS := srcFS.ID() == dstFS.ID()
+	if sameFS && info.IsDir() && srcFS.IsSubpath(src, dst) {
+		return opStats{}, fmt.Errorf("cannot move directory into itself: %s", srcFS.Base(src))
+	}
+	dstInfo, dstErr := dstFS.Lstat(dst)
+	if dstErr == nil && sameFS && srcFS.SameFile(src, dst, info, dstInfo) {
+		return opStats{}, fmt.Errorf("source and destination are the same: %s", srcFS.Base(src))
+	}
+	if dstErr == nil {
+		if info.IsDir() && !dstInfo.IsDir() {
+			return opStats{}, fmt.Errorf("cannot overwrite non-directory %q with directory", dstFS.Base(dst))
+		}
+		if !info.IsDir() && dstInfo.IsDir() {
+			return opStats{}, fmt.Errorf("cannot overwrite directory %q with file", dstFS.Base(dst))
+		}
+	}
+
+	c := &copier{
+		srcFS:      srcFS,
+		dstFS:      dstFS,
+		mode:       opts.mode,
+		rep:        opts.rep,
+		onConflict: opts.onConflict,
+	}
+
+	// Destination does not exist: fast atomic rename on the same FS,
+	// otherwise copy + remove.
+	if errors.Is(dstErr, os.ErrNotExist) {
+		if sameFS {
+			if err := srcFS.Rename(src, dst); err == nil {
+				c.stats.copied++
+				return c.stats, nil
+			} else if !errors.Is(err, syscall.EXDEV) {
+				return c.stats, err
+			}
+		}
+		stats, err := copyBetween(ctx, srcFS, src, dstFS, dst, opts)
+		if err != nil {
+			return stats, err
+		}
+		if err := removeBetween(ctx, srcFS, src); err != nil {
+			return stats, err
+		}
+		return stats, nil
+	} else if dstErr != nil {
+		return opStats{}, dstErr
+	}
+
+	// Destination already exists.
+	if info.Mode()&os.ModeSymlink != 0 {
+		_, err = c.moveSymlink(ctx, src, dst, srcFS.Base(src), info, dstInfo)
+		return c.stats, err
+	}
+	if !info.IsDir() {
+		c.total = info.Size()
+		_, err = c.moveFile(ctx, src, dst, srcFS.Base(src), info, dstInfo)
+		return c.stats, err
+	}
+	// Merging source directory into existing destination directory.
+	c.total = totalSizeFS(ctx, srcFS, src)
+	_, err = c.moveDir(ctx, src, dst, "")
+	return c.stats, err
+}
+
+// copier carries shared endpoints, overwrite policy, stats, and
+// progress counter across a recursive copy, move, or archive extract.
+type copier struct {
+	srcFS      fileSystem
+	dstFS      fileSystem
+	mode       overwriteMode
+	rep        reporter
+	onConflict conflictResolver
+	done       int64
+	total      int64
+	stats      opStats
+}
+
+func (c *copier) sameFS() bool {
+	return c.srcFS != nil && c.dstFS != nil && c.srcFS.ID() == c.dstFS.ID()
+}
+
+// report adds n freshly processed bytes to the running total and
+// forwards the combined progress to the UI.
+func (c *copier) report(n int64) error {
+	c.done += n
+	if c.rep == nil {
+		return nil
+	}
+	return c.rep(c.done, c.total)
+}
+
+// fileDecision is the concrete action for a single colliding file after
+// evaluating c.mode (and prompting the user when mode == owAsk).
+type fileDecision int
+
+const (
+	decWrite fileDecision = iota
+	decSkip
+	decAppend
+)
+
+func (c *copier) resolveConflict(ctx context.Context, src, dst, relName string, srcInfo, dstInfo os.FileInfo) (fileDecision, error) {
+	if err := ctx.Err(); err != nil {
+		return decSkip, err
+	}
+	if c.sameFS() && c.srcFS.SameFile(src, dst, srcInfo, dstInfo) {
+		return decSkip, fmt.Errorf("source and destination are the same: %s", relName)
+	}
+	if dstInfo.IsDir() {
+		return decSkip, fmt.Errorf("cannot overwrite directory %q with file", relName)
+	}
+
+	switch c.mode {
+	case owOverwrite:
+		return decWrite, nil
+	case owSkip:
+		return decSkip, nil
+	case owAppend:
+		return decAppend, nil
+	case owRefresh:
+		if srcInfo.ModTime().After(dstInfo.ModTime()) {
+			return decWrite, nil
+		}
+		return decSkip, nil
+	}
+
+	// owAsk: consult the interactive conflict callback.
+	if c.onConflict == nil {
+		return decWrite, nil
+	}
+	info := conflictInfo{
+		srcPath:   src,
+		dstPath:   dst,
+		relName:   relName,
+		srcSize:   srcInfo.Size(),
+		srcTime:   srcInfo.ModTime(),
+		dstSize:   dstInfo.Size(),
+		dstTime:   dstInfo.ModTime(),
+		isSymlink: srcInfo.Mode()&os.ModeSymlink != 0,
+	}
+	act, err := c.onConflict(ctx, info)
+	if err != nil {
+		return decSkip, err
+	}
+	switch act {
+	case actOverwrite:
+		return decWrite, nil
+	case actOverwriteAll:
+		c.mode = owOverwrite
+		return decWrite, nil
+	case actSkip:
+		return decSkip, nil
+	case actSkipAll:
+		c.mode = owSkip
+		return decSkip, nil
+	case actAppend:
+		return decAppend, nil
+	case actRefresh:
+		c.mode = owRefresh
+		if srcInfo.ModTime().After(dstInfo.ModTime()) {
+			return decWrite, nil
+		}
+		return decSkip, nil
+	default: // actCancel
+		return decSkip, context.Canceled
+	}
+}
+
+func (c *copier) copySymlink(ctx context.Context, src, dst, relName string, srcInfo os.FileInfo) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if dstInfo, err := c.dstFS.Lstat(dst); err == nil {
+		dec, rerr := c.resolveConflict(ctx, src, dst, relName, srcInfo, dstInfo)
+		if rerr != nil {
+			return rerr
+		}
+		switch dec {
+		case decSkip:
+			c.stats.skipped++
+			return nil
+		case decAppend:
+			return fmt.Errorf("cannot append symlink: %s", relName)
+		}
+		if err := c.dstFS.Remove(dst); err != nil {
+			return err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	target, err := c.srcFS.Readlink(src)
+	if err != nil {
+		return err
+	}
+	if err := c.dstFS.Symlink(target, dst); err != nil {
+		return err
+	}
+	c.stats.copied++
+	return nil
+}
+
+func (c *copier) moveSymlink(ctx context.Context, src, dst, relName string, srcInfo, dstInfo os.FileInfo) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if dstInfo != nil {
+		dec, rerr := c.resolveConflict(ctx, src, dst, relName, srcInfo, dstInfo)
+		if rerr != nil {
+			return false, rerr
+		}
+		switch dec {
+		case decSkip:
+			c.stats.skipped++
+			return false, nil
+		case decAppend:
+			return false, fmt.Errorf("cannot append symlink: %s", relName)
+		}
+	}
+	if c.sameFS() {
+		if err := c.srcFS.Rename(src, dst); err == nil {
+			c.stats.copied++
+			return true, nil
+		} else if !errors.Is(err, syscall.EXDEV) {
+			return false, err
+		}
+	}
+	// Cross-device or cross-FS symlink move.
+	if dstInfo != nil {
+		if err := c.dstFS.Remove(dst); err != nil {
+			return false, err
+		}
+	}
+	target, err := c.srcFS.Readlink(src)
+	if err != nil {
+		return false, err
+	}
+	if err := c.dstFS.Symlink(target, dst); err != nil {
+		return false, err
+	}
+	if err := c.srcFS.Remove(src); err != nil {
+		return false, err
+	}
+	c.stats.copied++
+	return true, nil
+}
+
+func (c *copier) copyFile(ctx context.Context, src, dst, relName string, srcInfo os.FileInfo) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if dstInfo, err := c.dstFS.Lstat(dst); err == nil {
+		dec, rerr := c.resolveConflict(ctx, src, dst, relName, srcInfo, dstInfo)
+		if rerr != nil {
+			return rerr
+		}
+		switch dec {
+		case decSkip:
+			c.stats.skipped++
+			return c.report(srcInfo.Size())
+		case decAppend:
+			if err := c.appendFile(ctx, src, dst, dstInfo); err != nil {
+				return err
+			}
+			c.stats.appended++
+			return nil
+		case decWrite:
+			// If destination is a symlink, remove the link itself rather
+			// than writing through it to its target.
+			if dstInfo.Mode()&os.ModeSymlink != 0 {
+				if err := c.dstFS.Remove(dst); err != nil {
+					return err
+				}
+			}
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err := c.writeFile(ctx, src, dst, srcInfo); err != nil {
+		return err
+	}
+	c.stats.copied++
+	return nil
+}
+
+func (c *copier) moveFile(ctx context.Context, src, dst, relName string, srcInfo, dstInfo os.FileInfo) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if dstInfo != nil {
+		dec, rerr := c.resolveConflict(ctx, src, dst, relName, srcInfo, dstInfo)
+		if rerr != nil {
+			return false, rerr
+		}
+		switch dec {
+		case decSkip:
+			c.stats.skipped++
+			return false, c.report(srcInfo.Size())
+		case decAppend:
+			if err := c.appendFile(ctx, src, dst, dstInfo); err != nil {
+				return false, err
+			}
+			if err := c.srcFS.Remove(src); err != nil {
+				return false, err
+			}
+			c.stats.appended++
+			return true, nil
+		}
+	}
+	if c.sameFS() {
+		if err := c.srcFS.Rename(src, dst); err == nil {
+			c.stats.copied++
+			return true, c.report(srcInfo.Size())
+		} else if !errors.Is(err, syscall.EXDEV) {
+			return false, err
+		}
+	}
+	// Cross-device or cross-FS move: copy then delete source.
+	if dstInfo != nil && dstInfo.Mode()&os.ModeSymlink != 0 {
+		if err := c.dstFS.Remove(dst); err != nil {
+			return false, err
+		}
+	}
+	if err := c.writeFile(ctx, src, dst, srcInfo); err != nil {
+		return false, err
+	}
+	if err := c.srcFS.Remove(src); err != nil {
+		return false, err
+	}
+	c.stats.copied++
+	return true, nil
+}
+
+func (c *copier) writeFile(ctx context.Context, src, dst string, srcInfo os.FileInfo) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	in, err := c.srcFS.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+
+	mode := os.FileMode(0o644)
+	if srcInfo != nil && srcInfo.Mode().Perm() != 0 {
+		mode = srcInfo.Mode().Perm()
+	}
+	out, err := c.dstFS.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, mode)
+	if err != nil {
+		return err
+	}
+	// A failed or cancelled copy must not leave a half-written file behind.
+	ok := false
+	closed := false
+	defer func() {
+		if !closed {
+			out.Close()
+		}
+		if !ok {
+			_ = c.dstFS.Remove(dst)
+		}
+	}()
+	if _, err := io.Copy(&countingWriter{w: out, prog: c.report}, in); err != nil {
+		return err
+	}
+	if err := out.Sync(); err != nil {
+		// Sync may fail on special filesystems; ignore EINVAL/EROFS.
+		if !errors.Is(err, syscall.EINVAL) && !errors.Is(err, syscall.EROFS) {
+			return err
+		}
+	}
+	if err := out.Close(); err != nil {
+		closed = true
+		return err
+	}
+	closed = true
+	ok = true
+	// Preserve source modification time so DN's Refresh mode and
+	// conflict comparison timestamps stay accurate (best-effort).
+	if srcInfo != nil && !srcInfo.ModTime().IsZero() {
+		_ = c.dstFS.Chtimes(dst, srcInfo.ModTime(), srcInfo.ModTime())
+	}
+	return nil
+}
+
+// appendFile appends src's bytes to the end of existing file dst.
+// On error or cancellation, dst is truncated back to its original size.
+func (c *copier) appendFile(ctx context.Context, src, dst string, dstInfo os.FileInfo) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if dstInfo != nil && dstInfo.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("cannot append to symlink: %s", c.dstFS.Base(dst))
+	}
+	in, err := c.srcFS.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+
+	origSize := int64(0)
+	if dstInfo != nil {
+		origSize = dstInfo.Size()
+	}
+	out, err := c.dstFS.OpenFile(dst, os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		return err
+	}
+	ok := false
+	defer func() {
+		if !ok {
+			_ = out.Truncate(origSize)
+		}
+		out.Close()
+	}()
+	if _, err := io.Copy(&countingWriter{w: out, prog: c.report}, in); err != nil {
+		return err
+	}
+	if err := out.Sync(); err != nil {
+		if !errors.Is(err, syscall.EINVAL) && !errors.Is(err, syscall.EROFS) {
+			return err
+		}
+	}
+	ok = true
+	return nil
+}
+
+func (c *copier) copyDir(ctx context.Context, src, dst, relBase string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	mode := os.FileMode(0o755)
+	if info, err := c.srcFS.Lstat(src); err == nil && info.Mode().Perm() != 0 {
+		mode = info.Mode().Perm()
+	}
+	if err := c.dstFS.MkdirAll(dst, mode); err != nil {
+		return err
+	}
+	items, err := c.srcFS.ReadDir(src)
+	if err != nil {
+		return err
+	}
+	for _, it := range items {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		name := it.Name()
+		s := c.srcFS.Join(src, name)
+		d := c.dstFS.Join(dst, name)
+		rel := name
+		if relBase != "" {
+			rel = relBase + "/" + name
+		}
+		info, err := c.srcFS.Lstat(s)
+		if err != nil {
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			if err := c.copySymlink(ctx, s, d, rel, info); err != nil {
+				return err
+			}
+			continue
+		}
+		if info.IsDir() {
+			if dstInfo, err := c.dstFS.Lstat(d); err == nil && !dstInfo.IsDir() {
+				return fmt.Errorf("cannot overwrite non-directory %q with directory", rel)
+			}
+			if err := c.copyDir(ctx, s, d, rel); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := c.copyFile(ctx, s, d, rel, info); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// moveDir merges src into existing directory dst, honoring overwrite
+// rules per file. Returns true if every entry under src was moved
+// (and src itself was removed); returns false if any entry was skipped.
+func (c *copier) moveDir(ctx context.Context, src, dst, relBase string) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	mode := os.FileMode(0o755)
+	if info, err := c.srcFS.Lstat(src); err == nil && info.Mode().Perm() != 0 {
+		mode = info.Mode().Perm()
+	}
+	if err := c.dstFS.MkdirAll(dst, mode); err != nil {
+		return false, err
+	}
+	items, err := c.srcFS.ReadDir(src)
+	if err != nil {
+		return false, err
+	}
+	allMoved := true
+	for _, it := range items {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		name := it.Name()
+		s := c.srcFS.Join(src, name)
+		d := c.dstFS.Join(dst, name)
+		rel := name
+		if relBase != "" {
+			rel = relBase + "/" + name
+		}
+		info, err := c.srcFS.Lstat(s)
+		if err != nil {
+			return false, err
+		}
+		dstInfo, dstErr := c.dstFS.Lstat(d)
+		if dstErr != nil && !errors.Is(dstErr, os.ErrNotExist) {
+			return false, dstErr
+		}
+		if errors.Is(dstErr, os.ErrNotExist) {
+			dstInfo = nil
+		}
+
+		if info.Mode()&os.ModeSymlink != 0 {
+			moved, err := c.moveSymlink(ctx, s, d, rel, info, dstInfo)
+			if err != nil {
+				return false, err
+			}
+			if !moved {
+				allMoved = false
+			}
+			continue
+		}
+		if info.IsDir() {
+			if dstInfo == nil {
+				if c.sameFS() {
+					if err := c.srcFS.Rename(s, d); err == nil {
+						c.stats.copied++
+						continue
+					} else if !errors.Is(err, syscall.EXDEV) {
+						return false, err
+					}
+				}
+				if err := c.copyDir(ctx, s, d, rel); err != nil {
+					return false, err
+				}
+				if err := removeBetween(ctx, c.srcFS, s); err != nil {
+					return false, err
+				}
+				continue
+			}
+			if !dstInfo.IsDir() {
+				return false, fmt.Errorf("cannot overwrite non-directory %q with directory", rel)
+			}
+			subMoved, err := c.moveDir(ctx, s, d, rel)
+			if err != nil {
+				return false, err
+			}
+			if !subMoved {
+				allMoved = false
+			}
+			continue
+		}
+		moved, err := c.moveFile(ctx, s, d, rel, info, dstInfo)
+		if err != nil {
+			return false, err
+		}
+		if !moved {
+			allMoved = false
+		}
+	}
+	if allMoved {
+		if err := c.srcFS.Remove(src); err != nil {
+			return false, err
+		}
+	}
+	return allMoved, nil
+}
+
+// countingWriter wraps a destination writer and reports the byte delta
+// of each Write call to prog (never cumulative, so copier.done counts
+// each byte exactly once).
+type countingWriter struct {
+	w    io.Writer
+	prog func(delta int64) error
+}
+
+func (cw *countingWriter) Write(p []byte) (int, error) {
+	n, err := cw.w.Write(p)
+	if n > 0 {
+		if perr := cw.prog(int64(n)); perr != nil {
+			return n, perr
+		}
+	}
+	return n, err
+}
+
+// removeTree deletes a local file, symlink, or directory tree while
+// honoring ctx cancellation on every entry.
+func removeTree(ctx context.Context, path string) error {
+	return removeBetween(ctx, hostFS, path)
+}
+
+// removeBetween deletes a file, symlink, or directory tree on fsys
+// while honoring ctx cancellation on every entry. Symlinks are removed
+// as links, never followed.
+func removeBetween(ctx context.Context, fsys fileSystem, target string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	info, err := fsys.Lstat(target)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return fsys.Remove(target)
+	}
+	items, err := fsys.ReadDir(target)
+	if err != nil {
+		return err
+	}
+	for _, it := range items {
+		if err := removeBetween(ctx, fsys, fsys.Join(target, it.Name())); err != nil {
+			return err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return fsys.Remove(target)
+}
+
+// totalSizeFS sums the sizes of all regular files under root on fsys.
+// Individual read errors are skipped, not fatal.
+func totalSizeFS(ctx context.Context, fsys fileSystem, root string) int64 {
+	if ctx.Err() != nil {
+		return 0
+	}
+	info, err := fsys.Lstat(root)
+	if err != nil {
+		return 0
+	}
+	if info.Mode().IsRegular() {
+		return info.Size()
+	}
+	if !info.IsDir() {
+		return 0
+	}
+	items, err := fsys.ReadDir(root)
+	if err != nil {
+		return 0
+	}
+	var total int64
+	for _, it := range items {
+		if ctx.Err() != nil {
+			return total
+		}
+		if it.Mode().IsRegular() {
+			total += it.Size()
+		} else if it.IsDir() && it.Mode()&os.ModeSymlink == 0 {
+			total += totalSizeFS(ctx, fsys, fsys.Join(root, it.Name()))
+		}
+	}
+	return total
+}

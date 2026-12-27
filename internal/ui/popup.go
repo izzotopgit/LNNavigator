@@ -1,0 +1,1088 @@
+package ui
+
+import (
+	"fmt"
+	"strings"
+	"time"
+	"unicode"
+	"unicode/utf8"
+
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/mattn/go-runewidth"
+)
+
+// Popup kinds.
+const (
+	popInput           = iota // single-line text input (mkdir)
+	popPassword               // masked single-line input (SSH password / passphrase)
+	popButtons                // button row(s) (delete confirm, overwrite conflict, host key trust)
+	popInfo                   // multi-line read-only info/help box with [OK]
+	popCopyMove               // DN Copy / Move dialog: destination input + File exists radio + [OK]/[Cancel]
+	popQuickConnect           // DN Quick Connect (SSH) dialog with key dropdown & save checkbox
+	popSMBCreds               // DN SMB Credentials dialog (Domain/User/Pass + Save to OS Keyring)
+	popSMBQuickConnect        // DN Quick Connect (SMB) dialog
+)
+
+// Focus sections inside popCopyMove.
+const (
+	focusInput = iota
+	focusRadio
+	focusButtons
+)
+
+// owOption pairs a DN "File exists" radio label and hotkey with its mode.
+type owOption struct {
+	mode   overwriteMode
+	label  string
+	hotkey rune
+}
+
+// copyMoveOwOptions lists the classic DN Copy/Move overwrite modes in
+// enum order so radio index == overwriteMode.
+var copyMoveOwOptions = []owOption{
+	{owAsk, "Ask", 'a'},
+	{owOverwrite, "Overwrite all", 'o'},
+	{owSkip, "Skip all", 's'},
+	{owRefresh, "Refresh old", 'r'},
+	{owAppend, "Append all", 'p'},
+}
+
+// conflictButtons lists the classic DN File Exists conflict actions.
+type conflictBtn struct {
+	label  string
+	hotkey rune
+	action conflictAction
+}
+
+var conflictButtons = []conflictBtn{
+	{"Overwrite", 'o', actOverwrite},
+	{"All", 'a', actOverwriteAll},
+	{"Skip", 's', actSkip},
+	{"Skip all", 'k', actSkipAll},
+	{"Append", 'p', actAppend},
+	{"Refresh", 'r', actRefresh},
+	{"Cancel", 'c', actCancel},
+}
+
+const conflictBtnRowBreak = 4 // Row 1: Overwrite/All/Skip/Skip all; Row 2: Append/Refresh/Cancel
+
+// popup is the modal dialog state. A nil *popup on the model means no
+// popup is open. Popups are composited as centered Turbo Vision / DN
+// bordered boxes with drop shadows over the live panel screen.
+type popup struct {
+	kind        int
+	title       string
+	body        []string              // message or info lines above input/buttons
+	buttons     []string              // popButtons/popInfo/popCopyMove: button labels; sel indexes them
+	btnHotkeys  []rune                // optional per-button lowercase hotkey runes (0 = first rune)
+	btnRowBreak int                   // if >0, splits buttons onto a second row starting at this index
+	sel         int                   // selected button
+	buf         []rune                // input buffer (popInput, popCopyMove)
+	focus       int                   // active control in popCopyMove (focusInput/focusRadio/focusButtons)
+	radio       int                   // selected overwriteMode in popCopyMove
+	alignLeft   bool                  // left-align body lines (help, file-exists comparison)
+	danger      bool                  // true = DN red warning box (F8 delete)
+	canSave     bool                  // popPassword: show optional OS keyring save checkbox
+	saveChecked bool                  // popPassword: user opted in to save password to OS keyring
+	focusSave   bool                  // popPassword: focus is on the save checkbox
+	qc          *quickConnectState    // state for popQuickConnect
+	sc          *smbCredsState        // state for popSMBCreds
+	sqc         *smbQuickConnectState // state for popSMBQuickConnect
+}
+
+// pendingOp describes the file or connection operation a popup confirms.
+type pendingOp struct {
+	kind      string     // "copy" | "move" | "extract" | "delete" | "mkdir" | "conflict" | "quickconnect" | "sshhostkey" | "sshpassword"
+	srcFS     fileSystem // source filesystem (copy/move/delete)
+	dstFS     fileSystem // destination filesystem (copy/move/extract)
+	src       string     // source path (copy/move/delete)
+	srcDir    string     // base directory for resolving relative destinations
+	dstDir    string     // opposite panel dir (for cross-FS relative destinations)
+	name      string     // entry name, for messages
+	archive   *archiveFS // source archive for "extract"
+	archInner string     // normalized inner path inside archive for "extract"
+}
+
+// buttonHotkey returns the lowercase hotkey rune for button i.
+func (p *popup) buttonHotkey(i int) rune {
+	if i >= 0 && i < len(p.btnHotkeys) && p.btnHotkeys[i] != 0 {
+		return unicode.ToLower(p.btnHotkeys[i])
+	}
+	if i >= 0 && i < len(p.buttons) && len(p.buttons[i]) > 0 {
+		r, _ := utf8.DecodeRuneInString(p.buttons[i])
+		if r != utf8.RuneError {
+			return unicode.ToLower(r)
+		}
+	}
+	return 0
+}
+
+// popupKey routes keys while a popup is open.
+func (m *model) popupKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	p := m.pop
+	s := msg.String()
+	if s == "ctrl+c" {
+		_, _ = m.cancelPopup()
+		m.closeAllRemotes()
+		m.quitting = true
+		return m, tea.Quit
+	}
+	if p.kind == popQuickConnect {
+		return m.quickConnectKey(msg)
+	}
+	if p.kind == popSMBCreds {
+		return m.smbCredsKey(msg)
+	}
+	if p.kind == popSMBQuickConnect {
+		return m.smbQuickConnectKey(msg)
+	}
+	if s == "esc" {
+		return m.cancelPopup()
+	}
+	switch p.kind {
+	case popInput, popPassword:
+		if p.kind == popPassword && p.canSave {
+			switch s {
+			case "tab", "shift+tab", "up", "down":
+				p.focusSave = !p.focusSave
+				return m, nil
+			}
+			if p.focusSave {
+				switch s {
+				case " ":
+					p.saveChecked = !p.saveChecked
+					return m, nil
+				case "enter":
+					return m.commitPopup()
+				}
+				return m, nil
+			}
+		}
+		switch msg.Type {
+		case tea.KeyRunes:
+			for _, r := range msg.Runes {
+				if r >= 0x20 {
+					p.buf = append(p.buf, r)
+				}
+			}
+		case tea.KeySpace:
+			p.buf = append(p.buf, ' ')
+		case tea.KeyBackspace:
+			if len(p.buf) > 0 {
+				p.buf = p.buf[:len(p.buf)-1]
+			}
+		case tea.KeyEnter:
+			return m.commitPopup()
+		}
+
+	case popCopyMove:
+		return m.copyMovePopupKey(msg)
+
+	case popButtons:
+		// Check explicit/initial button hotkeys before vim h/j/k/l so
+		// hotkeys like 'k' (Skip all) always activate their button.
+		if msg.Type == tea.KeyRunes && len(msg.Runes) > 0 && !msg.Alt {
+			r := unicode.ToLower(msg.Runes[0])
+			for i := range p.buttons {
+				if p.buttonHotkey(i) == r {
+					p.sel = i
+					return m.commitPopup()
+				}
+			}
+		}
+		switch s {
+		case "left", "h":
+			if p.sel > 0 {
+				p.sel--
+			}
+		case "right", "l":
+			if p.sel < len(p.buttons)-1 {
+				p.sel++
+			}
+		case "tab":
+			p.sel = (p.sel + 1) % len(p.buttons)
+		case "shift+tab":
+			p.sel = (p.sel + len(p.buttons) - 1) % len(p.buttons)
+		case "down", "j":
+			if p.btnRowBreak > 0 && p.btnRowBreak < len(p.buttons) {
+				if p.sel < p.btnRowBreak {
+					p.sel = min(p.btnRowBreak+p.sel, len(p.buttons)-1)
+				} else {
+					p.sel = min(p.sel-p.btnRowBreak, p.btnRowBreak-1)
+				}
+			}
+		case "up", "k":
+			if p.btnRowBreak > 0 && p.btnRowBreak < len(p.buttons) {
+				if p.sel >= p.btnRowBreak {
+					p.sel = min(p.sel-p.btnRowBreak, p.btnRowBreak-1)
+				} else {
+					p.sel = min(p.btnRowBreak+p.sel, len(p.buttons)-1)
+				}
+			}
+		case "enter":
+			return m.commitPopup()
+		}
+
+	case popInfo:
+		if s == "enter" || s == " " || s == "f1" || s == "q" {
+			m.closePopup()
+		}
+	}
+	return m, nil
+}
+
+// copyMovePopupKey handles keys for DN's multi-control Copy/Move popup.
+func (m *model) copyMovePopupKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	p := m.pop
+	s := msg.String()
+
+	// Turbo Vision Alt+<hotkey> switches the File exists radio option
+	// directly from any focus section (including while typing a path).
+	if msg.Alt && msg.Type == tea.KeyRunes && len(msg.Runes) > 0 {
+		r := unicode.ToLower(msg.Runes[0])
+		for i, opt := range copyMoveOwOptions {
+			if opt.hotkey == r {
+				p.radio = i
+				return m, nil
+			}
+		}
+		return m, nil
+	}
+
+	switch s {
+	case "tab":
+		p.focus = (p.focus + 1) % 3
+		return m, nil
+	case "shift+tab":
+		p.focus = (p.focus + 2) % 3
+		return m, nil
+	}
+
+	switch p.focus {
+	case focusInput:
+		switch msg.Type {
+		case tea.KeyRunes:
+			for _, r := range msg.Runes {
+				if r >= 0x20 {
+					p.buf = append(p.buf, r)
+				}
+			}
+		case tea.KeySpace:
+			p.buf = append(p.buf, ' ')
+		case tea.KeyBackspace:
+			if len(p.buf) > 0 {
+				p.buf = p.buf[:len(p.buf)-1]
+			}
+		case tea.KeyDown:
+			p.focus = focusRadio
+		case tea.KeyUp:
+			p.focus = focusButtons
+		case tea.KeyEnter:
+			p.sel = 0
+			return m.commitPopup()
+		}
+
+	case focusRadio:
+		n := len(copyMoveOwOptions)
+		switch s {
+		case "down", "j":
+			p.radio = (p.radio + 1) % n
+		case "up", "k":
+			p.radio = (p.radio + n - 1) % n
+		case "left", "right", "h", "l":
+			// Toggle between left column (0,1,2) and right column (3,4).
+			if p.radio < 3 {
+				if p.radio+3 < n {
+					p.radio += 3
+				} else {
+					p.radio = n - 1
+				}
+			} else {
+				p.radio -= 3
+			}
+		case "enter":
+			p.sel = 0
+			return m.commitPopup()
+		default:
+			if msg.Type == tea.KeyRunes && len(msg.Runes) > 0 {
+				r := unicode.ToLower(msg.Runes[0])
+				for i, opt := range copyMoveOwOptions {
+					if opt.hotkey == r {
+						p.radio = i
+						return m, nil
+					}
+				}
+			}
+		}
+
+	case focusButtons:
+		switch s {
+		case "left", "h":
+			if p.sel > 0 {
+				p.sel--
+			}
+		case "right", "l":
+			if p.sel < len(p.buttons)-1 {
+				p.sel++
+			}
+		case "up", "k":
+			p.focus = focusRadio
+		case "down", "j":
+			p.focus = focusInput
+		case "enter", " ":
+			return m.commitPopup()
+		default:
+			if msg.Type == tea.KeyRunes && len(msg.Runes) > 0 {
+				r := unicode.ToLower(msg.Runes[0])
+				for i := range p.buttons {
+					if p.buttonHotkey(i) == r {
+						p.sel = i
+						return m.commitPopup()
+					}
+				}
+			}
+		}
+	}
+	return m, nil
+}
+
+// cancelPopup closes any open popup. If a live overwrite conflict or
+// interactive SSH prompt was open, it aborts the waiting goroutine cleanly.
+func (m *model) cancelPopup() (tea.Model, tea.Cmd) {
+	switch m.pending.kind {
+	case "conflict":
+		m.pop = nil
+		m.pending = pendingOp{}
+		return m.replyConflict(actCancel)
+	case "sshhostkey":
+		m.pop = nil
+		m.pending = pendingOp{}
+		return m.replyHostKey(false)
+	case "sshpassword":
+		m.pop = nil
+		m.pending = pendingOp{}
+		return m.replyPassword("", false, false)
+	case "smbcreds":
+		m.pop = nil
+		m.pending = pendingOp{}
+		return m.replySMBCreds(smbCredsReply{OK: false})
+	}
+	m.closePopup()
+	return m, nil
+}
+
+// commitPopup dispatches the committed popup to its pending operation.
+func (m *model) commitPopup() (tea.Model, tea.Cmd) {
+	p := m.pop
+	m.pop = nil
+	pend := m.pending
+	m.pending = pendingOp{}
+	if p == nil {
+		return m, nil
+	}
+	switch pend.kind {
+	case "mkdir":
+		return m.commitMkdir(p)
+	case "delete":
+		if p.sel == 0 {
+			return m.startDeleteOp(pend.srcFS, pend.src)
+		}
+		m.message = ""
+		return m, nil
+	case "copy", "move", "extract":
+		if p.sel != 0 {
+			m.message = ""
+			return m, nil
+		}
+		return m.commitCopyMoveDialog(p, pend)
+	case "conflict":
+		act := actCancel
+		if p.sel >= 0 && p.sel < len(conflictButtons) {
+			act = conflictButtons[p.sel].action
+		}
+		return m.replyConflict(act)
+	case "sshhostkey":
+		return m.replyHostKey(p.sel == 0)
+	case "sshpassword":
+		return m.replyPassword(string(p.buf), p.saveChecked, true)
+	}
+	return m, nil
+}
+
+// closePopup dismisses the popup and clears the pending operation.
+func (m *model) closePopup() {
+	m.pop = nil
+	m.pending = pendingOp{}
+	m.message = ""
+}
+
+// openInputPopup opens a single-line text input dialog.
+func (m *model) openInputPopup(title, prompt, prefill string) {
+	var body []string
+	if prompt != "" {
+		body = []string{prompt}
+	}
+	m.pop = &popup{kind: popInput, title: title, body: body, buf: []rune(prefill)}
+}
+
+// openCopyMoveDialog opens DN's Copy, Extract, or Rename/Move popup
+// with an editable destination input and the "File exists" radio group.
+func (m *model) openCopyMoveDialog(kind, src, srcDir, name, prefill, dstLabel string) {
+	title := "Copy"
+	verb := "Copy"
+	switch kind {
+	case "move":
+		title = "Rename / Move"
+		verb = "Rename or move"
+	case "extract":
+		title = "Extract"
+		verb = "Extract"
+	}
+	prompt := fmt.Sprintf("%s %q to:", verb, name)
+	if dstLabel != "" {
+		prompt = fmt.Sprintf("%s %q to (%s):", verb, name, dstLabel)
+	}
+	m.pop = &popup{
+		kind:       popCopyMove,
+		title:      title,
+		body:       []string{prompt},
+		buf:        []rune(prefill),
+		focus:      focusInput,
+		radio:      int(owAsk),
+		buttons:    []string{"OK", "Cancel"},
+		btnHotkeys: []rune{'o', 'c'},
+		sel:        0,
+	}
+	m.pending = pendingOp{kind: kind, src: src, srcDir: srcDir, name: name}
+}
+
+// openConflictPopup opens DN's File Exists dialog comparing New (source)
+// vs Existing (destination) size and timestamp.
+func (m *model) openConflictPopup(info conflictInfo) {
+	tag := ""
+	if !info.srcTime.IsZero() && !info.dstTime.IsZero() {
+		switch {
+		case info.srcTime.After(info.dstTime):
+			tag = "(newer)"
+		case info.srcTime.Before(info.dstTime):
+			tag = "(older)"
+		default:
+			tag = "(same)"
+		}
+	}
+	newSize := humanSize(info.srcSize)
+	if info.isSymlink {
+		newSize = "<LINK>"
+	}
+	body := []string{
+		"File already exists: " + info.relName,
+		"",
+		formatConflictLine("New:", newSize, info.srcTime, tag),
+		formatConflictLine("Existing:", humanSize(info.dstSize), info.dstTime, ""),
+	}
+	labels := make([]string, len(conflictButtons))
+	hotkeys := make([]rune, len(conflictButtons))
+	for i, b := range conflictButtons {
+		labels[i] = b.label
+		hotkeys[i] = b.hotkey
+	}
+	m.pop = &popup{
+		kind:        popButtons,
+		title:       "Warning",
+		body:        body,
+		buttons:     labels,
+		btnHotkeys:  hotkeys,
+		btnRowBreak: conflictBtnRowBreak,
+		sel:         0,
+		alignLeft:   true,
+	}
+	m.pending = pendingOp{kind: "conflict", name: info.relName}
+}
+
+func formatConflictLine(label, sizeStr string, mod time.Time, tag string) string {
+	ts := "                   "
+	if !mod.IsZero() {
+		ts = mod.Format("02.01.2006 15:04:05")
+	}
+	line := fmt.Sprintf("%-9s %8s  %s", label, sizeStr, ts)
+	if tag != "" {
+		line += "  " + tag
+	}
+	return line
+}
+
+// openButtonsPopup opens a confirmation/choice dialog with default selection.
+func (m *model) openButtonsPopup(title, prompt string, buttons []string, defSel int, danger bool) {
+	var body []string
+	if prompt != "" {
+		body = []string{prompt}
+	}
+	m.pop = &popup{
+		kind:    popButtons,
+		title:   title,
+		body:    body,
+		buttons: buttons,
+		sel:     defSel,
+		danger:  danger,
+	}
+}
+
+// openErrorPopup displays an error message in a classic DN red danger
+// dialog box, wrapping long error text cleanly across multiple lines so
+// network/SMB errors are never truncated on a single status bar line.
+func (m *model) openErrorPopup(title, msg string) {
+	if title == "" {
+		title = "Error"
+	}
+	wrapW := min(54, max(24, m.screenWidth()-12))
+	body := wrapPopupText(strings.TrimSpace(msg), wrapW)
+	if len(body) == 0 {
+		body = []string{"Unknown error"}
+	}
+	m.pop = &popup{
+		kind:      popInfo,
+		title:     title,
+		body:      body,
+		buttons:   []string{"OK"},
+		sel:       0,
+		alignLeft: true,
+		danger:    true,
+	}
+	m.pending = pendingOp{}
+}
+
+// wrapPopupText wraps text into lines of at most maxW display columns,
+// preserving explicit newlines and hard-wrapping extra-long tokens.
+func wrapPopupText(text string, maxW int) []string {
+	if maxW < 8 {
+		maxW = 8
+	}
+	if text == "" {
+		return nil
+	}
+	var out []string
+	for _, para := range strings.Split(text, "\n") {
+		para = strings.TrimSpace(para)
+		if para == "" {
+			out = append(out, "")
+			continue
+		}
+		words := strings.Fields(para)
+		cur := ""
+		curW := 0
+		for _, w := range words {
+			ww := runewidth.StringWidth(w)
+			if cur == "" {
+				if ww <= maxW {
+					cur = w
+					curW = ww
+					continue
+				}
+				// Hard-wrap an overlong token (e.g. long path or URL).
+				out = append(out, hardWrapWord(w, maxW)...)
+				continue
+			}
+			if curW+1+ww <= maxW {
+				cur += " " + w
+				curW += 1 + ww
+			} else {
+				out = append(out, cur)
+				if ww <= maxW {
+					cur = w
+					curW = ww
+				} else {
+					chunks := hardWrapWord(w, maxW)
+					out = append(out, chunks[:len(chunks)-1]...)
+					cur = chunks[len(chunks)-1]
+					curW = runewidth.StringWidth(cur)
+				}
+			}
+		}
+		if cur != "" {
+			out = append(out, cur)
+		}
+	}
+	return out
+}
+
+func hardWrapWord(s string, maxW int) []string {
+	var out []string
+	var cur strings.Builder
+	curW := 0
+	for _, r := range s {
+		rw := runewidth.RuneWidth(r)
+		if rw <= 0 {
+			rw = 1
+		}
+		if curW+rw > maxW && curW > 0 {
+			out = append(out, cur.String())
+			cur.Reset()
+			curW = 0
+		}
+		cur.WriteRune(r)
+		curW += rw
+	}
+	if cur.Len() > 0 {
+		out = append(out, cur.String())
+	}
+	return out
+}
+
+// openHelpPopup opens the F1 key reference dialog.
+func (m *model) openHelpPopup() {
+	m.pop = &popup{
+		kind:      popInfo,
+		title:     "LN Navigator — Keys",
+		alignLeft: true,
+		body: []string{
+			"Tab            Switch panel",
+			"Up/Dn, j/k     Move cursor       g/G  First/Last",
+			"Enter, l       Open dir/archive  h/BS Parent / exit arc",
+			"[ / ]          History back/fwd  Alt+ch Quick find",
+			"F2, s          Cycle sort        v    Cycle panel view",
+			"a              Toggle Attr col   F9   Menu (SSH / Network)",
+			"r / S (in net) Passive refresh / Active /24 SMB scan",
+			"F3 / F4        View / Edit file",
+			"F5 / F6        Copy / Move or Rename (with overwrite options)",
+			"F7 / F8        Make dir / Delete",
+			"F10, q, Esc    Quit (Esc cancels running op)",
+		},
+		buttons: []string{"OK"},
+		sel:     0,
+	}
+}
+
+// progressBar renders a text progress bar of width w.
+func progressBar(done, total int64, w int) string {
+	if total <= 0 || w <= 0 {
+		return ""
+	}
+	filled := int(float64(done) / float64(total) * float64(w))
+	if filled > w {
+		filled = w
+	}
+	if filled < 0 {
+		filled = 0
+	}
+	return strings.Repeat("█", filled) + strings.Repeat("░", w-filled)
+}
+
+// renderButtonsRange renders a slice of classic Turbo Vision / DN
+// bracketed buttons with highlighted yellow hotkey letters.
+// activeIdx is the index (relative to the full p.buttons slice) shown
+// with the focused button style (-1 = none focused, default button 0
+// still keeps brackets in DialogBtn).
+func (m *model) renderButtonsRange(p *popup, from, to, activeIdx int, baseStyle string) string {
+	t := m.theme
+	var b strings.Builder
+	for i := from; i < to; i++ {
+		if i > from {
+			b.WriteString(baseStyle)
+			b.WriteString("  ")
+		}
+		focused := i == activeIdx
+		bracketed := focused || (activeIdx < 0 && i == p.sel)
+		btnStyle, keyStyle := t.DialogBtn, t.DialogBtnKey
+		if focused {
+			btnStyle, keyStyle = t.DialogBtnSel, t.DialogBtnSelKey
+		}
+		b.WriteString(btnStyle)
+		if bracketed {
+			b.WriteString("[ ")
+		} else {
+			b.WriteString("  ")
+		}
+		writeHotkeyLabel(&b, p.buttons[i], p.buttonHotkey(i), btnStyle, keyStyle)
+		if bracketed {
+			b.WriteString(" ]")
+		} else {
+			b.WriteString("  ")
+		}
+	}
+	b.WriteString(baseStyle)
+	return b.String()
+}
+
+// renderButtonsRows returns 1 or 2 rendered button lines for popup p.
+func (m *model) renderButtonsRows(p *popup, activeIdx int, baseStyle string) []string {
+	if len(p.buttons) == 0 {
+		return nil
+	}
+	if p.btnRowBreak > 0 && p.btnRowBreak < len(p.buttons) {
+		return []string{
+			m.renderButtonsRange(p, 0, p.btnRowBreak, activeIdx, baseStyle),
+			m.renderButtonsRange(p, p.btnRowBreak, len(p.buttons), activeIdx, baseStyle),
+		}
+	}
+	return []string{m.renderButtonsRange(p, 0, len(p.buttons), activeIdx, baseStyle)}
+}
+
+// renderRadioItem renders one Turbo Vision radio option like " (•) Ask "
+// with highlighted hotkey letter and focus highlight when active.
+func (m *model) renderRadioItem(opt owOption, selected, focused bool, width int) string {
+	t := m.theme
+	base, key := t.DialogBase, t.MenuKey
+	if focused {
+		base, key = t.DialogBtnSel, t.DialogBtnSelKey
+	}
+	dot := "( ) "
+	if selected {
+		dot = "(•) "
+	}
+	var b strings.Builder
+	b.WriteString(base)
+	b.WriteByte(' ')
+	b.WriteString(dot)
+	writeHotkeyLabel(&b, opt.label, opt.hotkey, base, key)
+	used := 1 + runewidth.StringWidth(dot) + runewidth.StringWidth(opt.label)
+	if used < width {
+		b.WriteString(strings.Repeat(" ", width-used))
+	} else {
+		b.WriteByte(' ')
+	}
+	b.WriteString(t.DialogBase)
+	return b.String()
+}
+
+// renderDialogBox builds the box rows (exact width outerW = innerW+2)
+// for a Turbo Vision / DN floating dialog.
+func (m *model) renderDialogBox(title string, lines []string, innerW int, danger bool) []string {
+	t := m.theme
+	base := t.DialogBase
+	border := t.DialogBorder
+	if danger {
+		base = t.DangerBase
+		border = t.DangerBorder
+	}
+	if innerW < 10 {
+		innerW = 10
+	}
+
+	// Top border with centered title: ╔═══ Title ═══╗
+	var top string
+	if title != "" {
+		tt := " " + title + " "
+		if runewidth.StringWidth(tt) > innerW-2 {
+			tt = fit(tt, innerW-2)
+		}
+		tw := runewidth.StringWidth(tt)
+		rem := innerW - tw
+		lp := rem / 2
+		rp := rem - lp
+		top = border + boxTopLeft + strings.Repeat(boxHoriz, lp) + tt + strings.Repeat(boxHoriz, rp) + boxTopRight + sgrReset
+	} else {
+		top = border + boxTopLeft + strings.Repeat(boxHoriz, innerW) + boxTopRight + sgrReset
+	}
+
+	rows := make([]string, 0, len(lines)+2)
+	rows = append(rows, top)
+	for _, ln := range lines {
+		clipped := truncateVis(ln, innerW)
+		padded := padVis(clipped, innerW)
+		rows = append(rows, border+boxVert+base+padded+border+boxVert+sgrReset)
+	}
+	rows = append(rows, border+boxBottomLeft+strings.Repeat(boxHoriz, innerW)+boxBottomRight+sgrReset)
+	return rows
+}
+
+// buildPopupBox returns the dialog box rows and their outer width for
+// the currently open popup (or running operation progress dialog).
+func (m *model) buildPopupBox(maxScreenW int) ([]string, int) {
+	if m.pop != nil {
+		if m.pop.kind == popSMBCreds && m.pop.sc != nil {
+			return m.buildSMBCredsBox(m.pop, maxScreenW)
+		}
+		if m.pop.kind == popSMBQuickConnect && m.pop.sqc != nil {
+			return m.buildSMBQuickConnectBox(m.pop, maxScreenW)
+		}
+		return m.buildDialogPopup(m.pop, maxScreenW)
+	}
+	if m.busy {
+		return m.buildProgressBox(maxScreenW)
+	}
+	return nil, 0
+}
+
+func (m *model) buildDialogPopup(p *popup, maxScreenW int) ([]string, int) {
+	t := m.theme
+	base := t.DialogBase
+	if p.danger {
+		base = t.DangerBase
+	}
+
+	maxInner := maxScreenW - 6 // leave room for borders + drop shadow
+	if maxInner < 16 {
+		maxInner = max(8, maxScreenW-2)
+	}
+
+	innerW := 32
+	if p.kind == popCopyMove {
+		innerW = 50
+	}
+	if tw := runewidth.StringWidth(p.title) + 6; tw > innerW {
+		innerW = tw
+	}
+	for _, b := range p.body {
+		if bw := runewidth.StringWidth(b) + 4; bw > innerW {
+			innerW = bw
+		}
+	}
+	if p.kind == popInput || p.kind == popPassword || p.kind == popCopyMove {
+		if iw := runewidth.StringWidth(string(p.buf)) + 6; iw > innerW {
+			innerW = iw
+		}
+	}
+	if p.kind == popPassword && p.canSave {
+		cbLabel := " [ ] Save password (" + m.sshCredStore().BackendName() + ") "
+		if bw := runewidth.StringWidth(cbLabel) + 4; bw > innerW {
+			innerW = bw
+		}
+		if hw := runewidth.StringWidth("Tab: Save   Enter: OK   Esc: Cancel") + 4; hw > innerW {
+			innerW = hw
+		}
+	}
+
+	btnFocusIdx := p.sel
+	if p.kind == popCopyMove && p.focus != focusButtons {
+		btnFocusIdx = -1
+	}
+	btnRows := m.renderButtonsRows(p, btnFocusIdx, base)
+	for _, br := range btnRows {
+		if bw := visWidth(br) + 4; bw > innerW {
+			innerW = bw
+		}
+	}
+	if innerW > maxInner {
+		innerW = maxInner
+	}
+
+	var lines []string
+	lines = append(lines, "") // top breathing room
+	for _, bl := range p.body {
+		if bl == "" {
+			lines = append(lines, "")
+			continue
+		}
+		if p.alignLeft || p.kind == popCopyMove {
+			text := bl
+			// Preserve the leaf filename on long conflict paths.
+			if strings.HasPrefix(text, "File already exists: ") && runewidth.StringWidth(text) > innerW-4 {
+				prefix := "File already exists: "
+				avail := max(4, innerW-4-runewidth.StringWidth(prefix))
+				text = prefix + strings.TrimRight(fitLeft(strings.TrimPrefix(text, prefix), avail), " ")
+			}
+			lines = append(lines, "  "+fit(text, max(1, innerW-4))+"  ")
+		} else {
+			lines = append(lines, centerVis(fit(bl, min(runewidth.StringWidth(bl), innerW-2)), innerW))
+		}
+	}
+
+	switch p.kind {
+	case popInput, popPassword:
+		fieldW := innerW - 4
+		if fieldW < 4 {
+			fieldW = innerW
+		}
+		var text string
+		if p.kind == popPassword {
+			text = strings.Repeat("•", len(p.buf))
+			if !p.focusSave {
+				text += "_"
+			}
+		} else {
+			text = string(p.buf) + "_"
+		}
+		field := t.DialogInput + fitLeft(text, fieldW) + base
+		lines = append(lines, "", centerVis(field, innerW))
+		if p.kind == popPassword && p.canSave {
+			cbBox := "[ ]"
+			if p.saveChecked {
+				cbBox = "[×]"
+			}
+			cbText := " " + cbBox + " Save password (" + m.sshCredStore().BackendName() + ") "
+			cbRoom := max(1, innerW-4)
+			if runewidth.StringWidth(cbText) > cbRoom {
+				cbText = " " + cbBox + " Save password "
+			}
+			cbRendered := cbText
+			if p.focusSave {
+				cbRendered = t.DialogBtnSel + fit(cbText, min(runewidth.StringWidth(cbText), cbRoom)) + base
+			}
+			lines = append(lines, "", "  "+cbRendered)
+			lines = append(lines, "", centerVis("Tab: Save   Enter: OK   Esc: Cancel", innerW))
+		} else {
+			lines = append(lines, "", centerVis("Enter: OK   Esc: Cancel", innerW))
+		}
+
+	case popCopyMove:
+		fieldW := innerW - 4
+		if fieldW < 4 {
+			fieldW = innerW
+		}
+		text := string(p.buf)
+		if p.focus == focusInput {
+			text += "_"
+		}
+		field := t.DialogInput + fitLeft(text, fieldW) + base
+		lines = append(lines, centerVis(field, innerW))
+		lines = append(lines, "")
+		lines = append(lines, "  "+fit("File exists:", max(1, innerW-4))+"  ")
+
+		// Classic 2-column DN radio cluster when wide enough; stacked fallback on narrow screens.
+		if innerW >= 42 {
+			const leftColW = 21
+			const rightColW = 19
+			for row := 0; row < 3; row++ {
+				leftIdx := row
+				rightIdx := row + 3
+				leftCell := m.renderRadioItem(
+					copyMoveOwOptions[leftIdx],
+					p.radio == leftIdx,
+					p.focus == focusRadio && p.radio == leftIdx,
+					leftColW,
+				)
+				rightCell := ""
+				if rightIdx < len(copyMoveOwOptions) {
+					rightCell = m.renderRadioItem(
+						copyMoveOwOptions[rightIdx],
+						p.radio == rightIdx,
+						p.focus == focusRadio && p.radio == rightIdx,
+						rightColW,
+					)
+				}
+				lines = append(lines, "  "+leftCell+" "+rightCell)
+			}
+		} else {
+			colW := max(12, innerW-4)
+			for i, opt := range copyMoveOwOptions {
+				lines = append(lines, "  "+m.renderRadioItem(opt, p.radio == i, p.focus == focusRadio && p.radio == i, colW))
+			}
+		}
+
+		lines = append(lines, "")
+		for _, br := range btnRows {
+			lines = append(lines, centerVis(br, innerW))
+		}
+		lines = append(lines, centerVis("Tab: Focus   Alt+Key: Mode   Esc: Cancel", innerW))
+
+	case popButtons, popInfo:
+		lines = append(lines, "")
+		for _, br := range btnRows {
+			lines = append(lines, centerVis(br, innerW))
+		}
+	}
+	lines = append(lines, "") // bottom breathing room
+
+	box := m.renderDialogBox(p.title, lines, innerW, p.danger)
+	return box, innerW + 2
+}
+
+func (m *model) buildProgressBox(maxScreenW int) ([]string, int) {
+	innerW := 46
+	if maxW := maxScreenW - 6; innerW > maxW {
+		innerW = max(16, maxW)
+	}
+	title := m.opLabel + ": " + m.opSubj
+	barW := innerW - 14
+	if barW < 10 {
+		barW = 10
+	}
+	var lines []string
+	lines = append(lines, "")
+	if m.opTotalN > 0 {
+		pct := float64(m.opDoneN) / float64(m.opTotalN) * 100
+		bar := progressBar(m.opDoneN, m.opTotalN, barW)
+		lines = append(lines, centerVis(fmt.Sprintf("[%s] %5.1f%%", bar, pct), innerW))
+		if m.opLabel == "scanning" {
+			lines = append(lines, centerVis(fmt.Sprintf("%d / %d hosts", m.opDoneN, m.opTotalN), innerW))
+		} else {
+			lines = append(lines, centerVis(fmt.Sprintf("%s / %s", humanSize(m.opDoneN), humanSize(m.opTotalN)), innerW))
+		}
+	} else {
+		lines = append(lines, centerVis("Working…", innerW))
+	}
+	lines = append(lines, "", centerVis("Esc: Cancel", innerW), "")
+	return m.renderDialogBox(title, lines, innerW, false), innerW + 2
+}
+
+// compositeOverlay draws the active popup or progress box centered
+// over screenRows, keeping underlying panel cells visible on both
+// sides and casting a 2-column × 1-row Turbo Vision drop shadow.
+func (m *model) compositeOverlay(screenRows []string, w int) {
+	if m.pop != nil && m.pop.kind == popQuickConnect && m.pop.qc != nil {
+		box, outerW, keyBoxRow, jumpBoxRow := m.buildQuickConnectBox(m.pop, w)
+		if len(box) == 0 {
+			return
+		}
+		top := max(0, (len(screenRows)-len(box))/2)
+		left := max(0, (w-outerW)/2)
+		m.compositeBoxAt(screenRows, box, top, left, outerW, w)
+		m.compositeQuickConnectDropdown(screenRows, top, left, outerW, keyBoxRow, jumpBoxRow, w)
+		return
+	}
+	box, outerW := m.buildPopupBox(w)
+	if len(box) == 0 {
+		return
+	}
+	m.compositeBox(screenRows, box, outerW, w)
+}
+
+// compositeBox centers a rendered box (width outerW) onto screenRows
+// with a classic DN/Turbo Vision drop shadow.
+func (m *model) compositeBox(screenRows, box []string, outerW, w int) {
+	top := (len(screenRows) - len(box)) / 2
+	if top < 0 {
+		top = 0
+	}
+	left := (w - outerW) / 2
+	if left < 0 {
+		left = 0
+	}
+	m.compositeBoxAt(screenRows, box, top, left, outerW, w)
+}
+
+// compositeBoxAt overlays any rendered box (width outerW) at screen
+// position (top, left) with a 2-column × 1-row Turbo Vision drop shadow.
+func (m *model) compositeBoxAt(screenRows, box []string, top, left, outerW, w int) {
+	t := m.theme
+	if top < 0 {
+		top = 0
+	}
+	if left < 0 {
+		left = 0
+	}
+
+	const shadowCols = 2
+	for i, bRow := range box {
+		y := top + i
+		if y < 0 || y >= len(screenRows) {
+			continue
+		}
+		orig := screenRows[y]
+		pre := sliceVisPrefix(orig, left)
+		afterBox := left + outerW
+		if i >= 1 && afterBox < w {
+			sw := min(shadowCols, w-afterBox)
+			sh := t.Shadow + plainSliceVis(orig, afterBox, sw) + sgrReset
+			suf := sliceVisSuffix(orig, afterBox+sw)
+			screenRows[y] = pre + bRow + sh + suf
+		} else {
+			suf := sliceVisSuffix(orig, afterBox)
+			screenRows[y] = pre + bRow + suf
+		}
+	}
+
+	// Bottom drop shadow row (shifted right by 2 columns).
+	botY := top + len(box)
+	if botY >= 0 && botY < len(screenRows) {
+		orig := screenRows[botY]
+		shStart := left + shadowCols
+		if shStart < w {
+			shW := min(outerW, w-shStart)
+			pre := sliceVisPrefix(orig, shStart)
+			sh := t.Shadow + plainSliceVis(orig, shStart, shW) + sgrReset
+			suf := sliceVisSuffix(orig, shStart+shW)
+			screenRows[botY] = pre + sh + suf
+		}
+	}
+}

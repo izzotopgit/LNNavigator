@@ -1,0 +1,1048 @@
+package ui
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/mattn/go-runewidth"
+)
+
+// entry is one row in a panel: a file, directory, symlink, share,
+// discovered LAN host, or "..".
+type entry struct {
+	name      string
+	isDir     bool // true for directories, "..", shares, LAN hosts, and symlinks to dirs
+	isParent  bool // true only for synthetic ".." parent entry
+	isSymlink bool // true when Lstat reports ModeSymlink
+	isShare   bool // true for SMB share entries under smb://host
+	netHost   *netHost
+	size      int64
+	modTime   time.Time
+	mode      os.FileMode // permission bits, used for DN file-type coloring
+}
+
+// panelLoc captures a visited panel location for per-panel [ / ] history.
+type panelLoc struct {
+	path      string
+	remote    *remoteFS
+	smb       *smbClient
+	smbShare  string
+	netBrowse bool
+	archFile  string
+	archDir   string
+}
+
+// panel is one file panel: a local, remote SFTP/SMB, network browser,
+// or archive VFS listing with a cursor, directory history, sort mode,
+// and column geometry.
+type panel struct {
+	path        string     // current directory on host OS or remote SFTP/SMB server
+	localPath   string     // remembered local host directory while connected remotely/net
+	remote      *remoteFS  // non-nil when connected to a remote SSH/SFTP host
+	smb         *smbClient // non-nil when connected to an SMB host or mounted share
+	netBrowse   bool       // true when browsing discovered LAN hosts (net://local)
+	netHosts    []netHost  // discovered LAN hosts backing net://local
+	netScanMode string     // "passive" or "active /24"
+	archive     *archiveFS // non-nil when browsing inside a .zip/.tar/.tar.gz/.tar.bz2 archive
+	archDir     string     // current directory inside archive ("" = archive root)
+	entries     []entry
+	cursor      int        // index into entries
+	offset      int        // first visible row
+	sortMode    int        // index into sortModeNames
+	findCh      rune       // DN-style quick find: last typed character (0 = inactive)
+	history     []panelLoc // visited locations; history[histIdx] is current
+	histIdx     int
+	extW        int   // widest extension in listing (floor minExtW), scaled responsively in layout()
+	sizeW       int   // adaptive Size-column width, measured in reload()
+	viewMode    int   // index into viewModeNames: detailed (default), detailed+ext, brief (3-col)
+	showAttr    bool  // show POSIX Attr column when panel width allows (default true, toggle via "a")
+	totalFiles  int   // real file count (excludes ".." and error rows)
+	totalDirs   int   // real subdir count (excludes "..")
+	totalBytes  int64 // sum of file sizes in this directory
+	lastErr     error // last ReadDir error during reloadSelect, if any
+}
+
+// inArchive reports whether the panel is currently browsing inside an archive.
+func (p *panel) inArchive() bool {
+	return p.archive != nil
+}
+
+// isNetwork reports whether the panel is in LAN Network Browser mode.
+func (p *panel) isNetwork() bool {
+	return p.netBrowse
+}
+
+// isSMB reports whether the panel is connected to an SMB host or share.
+func (p *panel) isSMB() bool {
+	return p.smb != nil
+}
+
+// isSMBShares reports whether the panel is listing shares on an SMB host
+// (smb://host, before entering a specific share).
+func (p *panel) isSMBShares() bool {
+	return p.smb != nil && p.smb.shareName == ""
+}
+
+// isVirtualBrowser reports whether the panel is showing a virtual host
+// or share listing (net://local or smb://host) rather than files.
+func (p *panel) isVirtualBrowser() bool {
+	return p.netBrowse || p.isSMBShares()
+}
+
+// isRemote reports whether the panel is currently backed by a remote
+// file-browsing session (SFTP or mounted SMB share).
+func (p *panel) isRemote() bool {
+	return p.remote != nil || (p.smb != nil && p.smb.shareName != "")
+}
+
+// remotePrefix returns the protocol://host[/share] header prefix for
+// active remote panels, or "" when local.
+func (p *panel) remotePrefix() string {
+	if p.remote != nil {
+		return p.remote.displayPrefix()
+	}
+	if p.smb != nil {
+		return p.smb.displayPrefix()
+	}
+	return ""
+}
+
+// fs returns the active fileSystem for this panel (SFTP, mounted SMB, or host OS).
+func (p *panel) fs() fileSystem {
+	if p.remote != nil {
+		return p.remote
+	}
+	if p.smb != nil && p.smb.shareName != "" {
+		return p.smb
+	}
+	return hostFS
+}
+
+func (p *panel) currentLoc() panelLoc {
+	if p.netBrowse {
+		return panelLoc{netBrowse: true}
+	}
+	if p.smb != nil {
+		return panelLoc{path: p.path, smb: p.smb, smbShare: p.smb.shareName}
+	}
+	if p.archive != nil {
+		return panelLoc{path: p.path, archFile: p.archive.filePath, archDir: p.archDir}
+	}
+	return panelLoc{path: p.path, remote: p.remote}
+}
+
+// displayPath returns the panel's visible path (host directory,
+// "net://local", "smb://host[/share]:/path", "sftp://alias:/dir",
+// or "/path/to/archive.zip:/sub/dir").
+func (p *panel) displayPath() string {
+	if p.netBrowse {
+		return "net://local"
+	}
+	if p.smb != nil {
+		if p.smb.shareName == "" {
+			return p.smb.displayPrefix()
+		}
+		return p.smb.displayPrefix() + ":" + p.path
+	}
+	if p.remote != nil {
+		return p.remote.displayPrefix() + ":" + p.path
+	}
+	if p.archive != nil {
+		return p.archive.filePath + ":/" + p.archDir
+	}
+	return p.path
+}
+
+// Sort modes cycled by the "s" key. ".." is always pinned first,
+// followed by directories, then files ordered by the active sort mode.
+const (
+	sortByName = iota
+	sortByExt
+	sortBySize
+	sortByDate
+)
+
+var sortModeNames = []string{"name", "ext", "size", "date"}
+
+// Panel view modes cycled per-panel with the "v" key.
+const (
+	viewDetailed    = iota // default: Name │ Size │ Date [│ Attr]
+	viewDetailedExt        // classic DN: Name │ Ext │ Size │ Date [│ Attr]
+	viewBrief              // DN 3-column files-only: Name │ Name │ Name
+)
+
+var viewModeNames = []string{"detailed", "detailed+ext", "brief (3-col)"}
+
+const briefCols = 3 // number of filename columns in DN Brief view
+
+// DN column grid geometry. Panels default to Linux mode (Name │ Size │
+// Date [│ Attr]) and toggle via "v" to classic DN mode with a
+// responsive Ext column and via "a" to show/hide POSIX file attributes.
+const (
+	minColWidth     = 36           // inner panel width below which rows stay name-only
+	minExtW         = 3            // always fits "Ext" header
+	minExtCap       = 4            // Ext cap on narrow (80-col) panels
+	maxExtCap       = 12           // Ext cap on wide terminals (.properties, .dockerfile)
+	minNameWithExt  = 14           // minimum Name width reserved before Ext expands
+	minNameWithAttr = 14           // minimum Name width required to display Attr column
+	minSizeW        = 7            // fits "Size", "<DIR>", "<UPDIR>", "1023.9M"
+	maxSizeW        = 9            // fits "<UP--DIR>" / "<SUB-DIR>"
+	dateColFmt      = "02.01.2006" // DN-style date column format
+	dateColW        = len(dateColFmt)
+	attrColW        = 10 // POSIX ls-style mode string, e.g. drwxr-xr-x / -rw-r--r--
+)
+
+func newPanel(dirPath string) *panel {
+	clean := filepath.Clean(dirPath)
+	p := &panel{
+		path:      clean,
+		localPath: clean,
+		history:   []panelLoc{{path: clean}},
+		showAttr:  true,
+	}
+	p.reloadFresh()
+	return p
+}
+
+// reload refreshes the panel listing while preserving the cursor on
+// the currently focused entry name if it still exists (or clamping to
+// the nearest row if it was removed).
+func (p *panel) reload() {
+	keep := ""
+	if p.cursor >= 0 && p.cursor < len(p.entries) {
+		keep = p.entries[p.cursor].name
+	}
+	p.reloadSelect(keep, true)
+}
+
+// reloadFresh loads a newly entered directory with cursor at index 0.
+func (p *panel) reloadFresh() {
+	p.reloadSelect("", false)
+}
+
+// reloadSelect reloads p.path and optionally positions the cursor on
+// targetName. keepIdx preserves the prior cursor index when targetName
+// is gone (e.g. after deleting a file).
+func (p *panel) reloadSelect(targetName string, keepIdx bool) {
+	prevCursor := p.cursor
+	prevOffset := p.offset
+
+	p.entries = nil
+	p.findCh = 0
+	p.totalFiles = 0
+	p.totalDirs = 0
+	p.totalBytes = 0
+	p.lastErr = nil
+
+	if p.netBrowse {
+		p.entries = append(p.entries, entry{
+			name:     "..",
+			isDir:    true,
+			isParent: true,
+		})
+		for i := range p.netHosts {
+			h := p.netHosts[i]
+			p.entries = append(p.entries, entry{
+				name:    h.IP,
+				isDir:   true,
+				netHost: &h,
+			})
+			p.totalDirs++
+		}
+		p.measureColumns()
+		p.restoreCursor(targetName, keepIdx, prevCursor, prevOffset)
+		return
+	} else if p.isSMBShares() {
+		p.entries = append(p.entries, entry{
+			name:     "..",
+			isDir:    true,
+			isParent: true,
+		})
+		for _, sh := range p.smb.shares {
+			p.entries = append(p.entries, entry{
+				name:    sh,
+				isDir:   true,
+				isShare: true,
+			})
+			p.totalDirs++
+		}
+		p.measureColumns()
+		p.restoreCursor(targetName, keepIdx, prevCursor, prevOffset)
+		return
+	} else if p.smb != nil && p.smb.shareName != "" {
+		// Always show ".." inside a mounted SMB share so root "/" steps back
+		// to the host share list (smb://host).
+		p.entries = append(p.entries, entry{
+			name:     "..",
+			isDir:    true,
+			isParent: true,
+		})
+		items, err := p.smb.ReadDir(p.path)
+		if err != nil {
+			p.lastErr = err
+			p.entries = append(p.entries, entry{name: "error: " + err.Error()})
+			p.cursor = 0
+			p.offset = 0
+			p.measureColumns()
+			return
+		}
+		for _, info := range items {
+			name := info.Name()
+			if name == "." || name == ".." {
+				continue
+			}
+			isSym := info.Mode()&os.ModeSymlink != 0
+			e := entry{
+				name:      name,
+				isDir:     info.IsDir(),
+				isSymlink: isSym,
+				size:      info.Size(),
+				modTime:   info.ModTime(),
+				mode:      info.Mode(),
+			}
+			if e.isDir {
+				p.totalDirs++
+			} else {
+				p.totalFiles++
+				p.totalBytes += e.size
+			}
+			p.entries = append(p.entries, e)
+		}
+	} else if p.archive != nil {
+		p.entries = append(p.entries, entry{
+			name:     "..",
+			isDir:    true,
+			isParent: true,
+		})
+		for _, ae := range p.archive.listDir(p.archDir) {
+			e := entry{
+				name:      ae.name,
+				isDir:     ae.isDir,
+				isSymlink: ae.isSymlink,
+				size:      ae.size,
+				modTime:   ae.modTime,
+				mode:      ae.mode,
+			}
+			if e.isDir {
+				p.totalDirs++
+			} else {
+				p.totalFiles++
+				p.totalBytes += e.size
+			}
+			p.entries = append(p.entries, e)
+		}
+	} else if p.remote != nil {
+		hasParent := p.remote.Dir(p.path) != p.path
+		if hasParent {
+			p.entries = append(p.entries, entry{
+				name:     "..",
+				isDir:    true,
+				isParent: true,
+			})
+		}
+		items, err := p.remote.ReadDir(p.path)
+		if err != nil {
+			p.lastErr = err
+			p.entries = append(p.entries, entry{name: "error: " + err.Error()})
+			p.cursor = 0
+			p.offset = 0
+			p.measureColumns()
+			return
+		}
+		for _, info := range items {
+			isSym := info.Mode()&os.ModeSymlink != 0
+			e := entry{
+				name:      info.Name(),
+				isDir:     info.IsDir(),
+				isSymlink: isSym,
+				size:      info.Size(),
+				modTime:   info.ModTime(),
+				mode:      info.Mode(),
+			}
+			if isSym {
+				if targetInfo, err := p.remote.Stat(p.remote.Join(p.path, e.name)); err == nil && targetInfo.IsDir() {
+					e.isDir = true
+				}
+			}
+			if e.isDir {
+				p.totalDirs++
+			} else {
+				p.totalFiles++
+				p.totalBytes += e.size
+			}
+			p.entries = append(p.entries, e)
+		}
+	} else {
+		hasParent := filepath.Dir(p.path) != p.path
+		if hasParent {
+			p.entries = append(p.entries, entry{
+				name:     "..",
+				isDir:    true,
+				isParent: true,
+			})
+		}
+
+		items, err := os.ReadDir(p.path)
+		if err != nil {
+			p.lastErr = err
+			p.entries = append(p.entries, entry{name: "error: " + err.Error()})
+			p.cursor = 0
+			p.offset = 0
+			p.measureColumns()
+			return
+		}
+
+		for _, it := range items {
+			isSym := it.Type()&os.ModeSymlink != 0
+			e := entry{
+				name:      it.Name(),
+				isDir:     it.IsDir(),
+				isSymlink: isSym,
+			}
+			if info, err := it.Info(); err == nil {
+				e.size = info.Size()
+				e.modTime = info.ModTime()
+				e.mode = info.Mode()
+			}
+			// Resolve symlink targets so symlinks to directories can be
+			// entered with Enter just like in DN / Midnight Commander.
+			if isSym {
+				if targetInfo, err := os.Stat(filepath.Join(p.path, e.name)); err == nil && targetInfo.IsDir() {
+					e.isDir = true
+				}
+			}
+			if e.isDir {
+				p.totalDirs++
+			} else {
+				p.totalFiles++
+				p.totalBytes += e.size
+			}
+			p.entries = append(p.entries, e)
+		}
+	}
+	sortEntries(p.entries, p.sortMode)
+	p.measureColumns()
+	p.restoreCursor(targetName, keepIdx, prevCursor, prevOffset)
+}
+
+func (p *panel) restoreCursor(targetName string, keepIdx bool, prevCursor, prevOffset int) {
+	p.cursor = 0
+	p.offset = 0
+	if targetName != "" {
+		found := false
+		for i, e := range p.entries {
+			if e.name == targetName {
+				p.cursor = i
+				found = true
+				break
+			}
+		}
+		if found {
+			p.offset = prevOffset
+			if p.offset > p.cursor {
+				p.offset = p.cursor
+			}
+			return
+		}
+	}
+	if keepIdx && len(p.entries) > 0 {
+		p.cursor = min(prevCursor, len(p.entries)-1)
+		p.offset = min(prevOffset, p.cursor)
+	}
+}
+
+// splitNameExt splits a filename into (stem, ext) for the DN Name│Ext
+// columns. Directories and dotfiles (e.g. ".bashrc") keep their full
+// name in stem with an empty ext so dotfiles don't break column widths.
+func splitNameExt(name string, isDir bool) (stem, ext string) {
+	if isDir {
+		return name, ""
+	}
+	idx := strings.LastIndexByte(name, '.')
+	if idx <= 0 || idx == len(name)-1 {
+		return name, ""
+	}
+	return name[:idx], name[idx+1:]
+}
+
+// measureColumns records the directory's widest extension (up to
+// maxExtCap; colWidths scales it down further on narrow terminals) and
+// bounded Size width so headers and dir tags never overflow.
+func (p *panel) measureColumns() {
+	extW := minExtW
+	sizeW := minSizeW
+	for _, e := range p.entries {
+		_, ext := splitNameExt(e.name, e.isDir)
+		if w := runewidth.StringWidth(ext); w > extW {
+			extW = w
+		}
+		if !e.isDir {
+			if w := runewidth.StringWidth(humanSize(e.size)); w > sizeW {
+				sizeW = w
+			}
+		}
+	}
+	if extW > maxExtCap {
+		extW = maxExtCap
+	}
+	if sizeW > maxSizeW {
+		sizeW = maxSizeW
+	}
+	p.extW, p.sizeW = extW, sizeW
+}
+
+// formatMode formats os.FileMode as a standard 10-character POSIX
+// attribute string (e.g. "drwxr-xr-x", "-rw-r--r--", "lrwxrwxrwx"),
+// including setuid/setgid/sticky bits. Synthetic ".." rows return spaces.
+func formatMode(mode os.FileMode, isParent bool) string {
+	if isParent || mode == 0 {
+		return strings.Repeat(" ", attrColW)
+	}
+	var buf [attrColW]byte
+	switch {
+	case mode&os.ModeSymlink != 0:
+		buf[0] = 'l'
+	case mode.IsDir():
+		buf[0] = 'd'
+	case mode&os.ModeNamedPipe != 0:
+		buf[0] = 'p'
+	case mode&os.ModeSocket != 0:
+		buf[0] = 's'
+	case mode&os.ModeCharDevice != 0:
+		buf[0] = 'c'
+	case mode&os.ModeDevice != 0:
+		buf[0] = 'b'
+	default:
+		buf[0] = '-'
+	}
+	const rwx = "rwxrwxrwx"
+	perm := mode.Perm()
+	for i := 0; i < 9; i++ {
+		if perm&(1<<uint(8-i)) != 0 {
+			buf[1+i] = rwx[i]
+		} else {
+			buf[1+i] = '-'
+		}
+	}
+	if mode&os.ModeSetuid != 0 {
+		if buf[3] == 'x' {
+			buf[3] = 's'
+		} else {
+			buf[3] = 'S'
+		}
+	}
+	if mode&os.ModeSetgid != 0 {
+		if buf[6] == 'x' {
+			buf[6] = 's'
+		} else {
+			buf[6] = 'S'
+		}
+	}
+	if mode&os.ModeSticky != 0 {
+		if buf[9] == 'x' {
+			buf[9] = 't'
+		} else {
+			buf[9] = 'T'
+		}
+	}
+	return string(buf[:])
+}
+
+// formatSizeCell returns the fixed-width Size cell text for entry e.
+func formatSizeCell(e entry, sizeW int) string {
+	switch {
+	case e.isParent:
+		tag := "<UPDIR>"
+		if sizeW >= 9 {
+			tag = "<UP--DIR>"
+		}
+		return fmt.Sprintf("%*s", sizeW, tag)
+	case e.isShare:
+		return fmt.Sprintf("%*s", sizeW, "<SHARE>")
+	case e.isDir:
+		tag := "<DIR>"
+		if sizeW >= 9 {
+			tag = "<SUB-DIR>"
+		}
+		return fmt.Sprintf("%*s", sizeW, tag)
+	default:
+		return fmt.Sprintf("%*s", sizeW, humanSize(e.size))
+	}
+}
+
+// sortEntries orders a listing: ".." always first, then directories,
+// then files ordered by mode (size descending, date newest first).
+func sortEntries(entries []entry, mode int) {
+	sort.SliceStable(entries, func(i, j int) bool {
+		if entries[i].isParent != entries[j].isParent {
+			return entries[i].isParent
+		}
+		if entries[i].isDir != entries[j].isDir {
+			return entries[i].isDir
+		}
+		return lessEntry(entries[i], entries[j], mode)
+	})
+}
+
+func lessEntry(a, b entry, mode int) bool {
+	switch mode {
+	case sortByExt:
+		_, ea := splitNameExt(a.name, a.isDir)
+		_, eb := splitNameExt(b.name, b.isDir)
+		lea, leb := strings.ToLower(ea), strings.ToLower(eb)
+		if lea != leb {
+			return lea < leb
+		}
+		return strings.ToLower(a.name) < strings.ToLower(b.name)
+	case sortBySize:
+		if a.size != b.size {
+			return a.size > b.size
+		}
+		return strings.ToLower(a.name) < strings.ToLower(b.name)
+	case sortByDate:
+		if !a.modTime.Equal(b.modTime) {
+			return a.modTime.After(b.modTime)
+		}
+		return strings.ToLower(a.name) < strings.ToLower(b.name)
+	default: // sortByName
+		return strings.ToLower(a.name) < strings.ToLower(b.name)
+	}
+}
+
+// chdir moves the panel into the directory or archive under the cursor
+// (or up on ".."). Returns (newDisplayPath, nil) on success, ("", nil)
+// on a regular non-archive file, or ("", err) when opening an archive fails.
+func (p *panel) chdir(height int) (string, error) {
+	if p.cursor < 0 || p.cursor >= len(p.entries) {
+		return "", nil
+	}
+	e := p.entries[p.cursor]
+	if e.isParent {
+		p.chdirUp(height)
+		return p.displayPath(), nil
+	}
+	if p.archive != nil {
+		if e.isDir {
+			p.archDir = joinInner(p.archDir, e.name)
+			p.pushHistory(p.currentLoc())
+			p.reloadFresh()
+			return p.displayPath(), nil
+		}
+		if isArchivePath(e.name) {
+			return "", errors.New("nested archives not supported (extract with F5 first)")
+		}
+		return "", nil
+	}
+	if p.smb != nil && p.smb.shareName != "" {
+		if !e.isDir {
+			if isArchivePath(e.name) {
+				return "", errors.New("copy archive locally with F5 to browse")
+			}
+			return "", nil
+		}
+		target := p.smb.Join(p.path, e.name)
+		info, err := p.smb.Stat(target)
+		if err != nil {
+			return "", err
+		}
+		if !info.IsDir() {
+			return "", nil
+		}
+		prevPath := p.path
+		p.path = p.smb.Clean(target)
+		p.reloadFresh()
+		if p.lastErr != nil {
+			readErr := p.lastErr
+			p.path = prevPath
+			p.reloadSelect(e.name, false)
+			return "", readErr
+		}
+		p.pushHistory(p.currentLoc())
+		return p.displayPath(), nil
+	}
+	if p.remote != nil {
+		if !e.isDir {
+			if isArchivePath(e.name) {
+				return "", errors.New("copy archive locally with F5 to browse")
+			}
+			return "", nil
+		}
+		target := p.remote.Join(p.path, e.name)
+		info, err := p.remote.Stat(target)
+		if err != nil {
+			return "", err
+		}
+		if !info.IsDir() {
+			return "", nil
+		}
+		prevPath := p.path
+		p.path = p.remote.Clean(target)
+		p.reloadFresh()
+		if p.lastErr != nil {
+			readErr := p.lastErr
+			p.path = prevPath
+			p.reloadSelect(e.name, false)
+			return "", readErr
+		}
+		p.pushHistory(p.currentLoc())
+		return p.displayPath(), nil
+	}
+	if !e.isDir {
+		if !isArchivePath(e.name) {
+			return "", nil
+		}
+		archPath := filepath.Join(p.path, e.name)
+		afs, err := openArchive(archPath)
+		if err != nil {
+			return "", fmt.Errorf("archive: %w", err)
+		}
+		p.archive = afs
+		p.archDir = ""
+		p.pushHistory(p.currentLoc())
+		p.reloadFresh()
+		return p.displayPath(), nil
+	}
+	target := filepath.Join(p.path, e.name)
+	info, err := os.Stat(target)
+	if err != nil {
+		return "", err
+	}
+	if !info.IsDir() {
+		return "", nil
+	}
+	prevPath := p.path
+	prevLocal := p.localPath
+	clean := filepath.Clean(target)
+	p.archive = nil
+	p.archDir = ""
+	p.path = clean
+	p.localPath = clean
+	p.reloadFresh()
+	if p.lastErr != nil {
+		readErr := p.lastErr
+		p.path = prevPath
+		p.localPath = prevLocal
+		p.reloadSelect(e.name, false)
+		return "", readErr
+	}
+	p.pushHistory(p.currentLoc())
+	return p.displayPath(), nil
+}
+
+// chdirUp moves the panel to the parent directory (or exits an archive
+// when at the archive root) and lands the cursor back on the exited
+// directory or archive file (classic DN behaviour).
+func (p *panel) chdirUp(height int) {
+	if p.archive != nil {
+		if p.archDir != "" {
+			exited := path.Base(p.archDir)
+			parent := path.Dir(p.archDir)
+			if parent == "." {
+				parent = ""
+			}
+			p.archDir = parent
+			p.pushHistory(p.currentLoc())
+			p.reloadSelect(exited, false)
+			p.ensureVisible(height)
+			return
+		}
+		// Exit archive back to its containing host directory.
+		archName := filepath.Base(p.archive.filePath)
+		p.archive = nil
+		p.archDir = ""
+		p.pushHistory(p.currentLoc())
+		p.reloadSelect(archName, false)
+		p.ensureVisible(height)
+		return
+	}
+	if p.smb != nil && p.smb.shareName != "" {
+		parent := p.smb.Dir(p.path)
+		if parent == p.path {
+			// At share root "/": unmount share and return to smb://host share list.
+			exitedShare := p.smb.shareName
+			p.smb.unmountShare()
+			p.path = "/"
+			p.pushHistory(p.currentLoc())
+			p.reloadSelect(exitedShare, false)
+			p.ensureVisible(height)
+			return
+		}
+		exited := p.smb.Base(p.path)
+		p.path = parent
+		p.pushHistory(p.currentLoc())
+		p.reloadSelect(exited, false)
+		p.ensureVisible(height)
+		return
+	}
+	if p.remote != nil {
+		parent := p.remote.Dir(p.path)
+		if parent == p.path {
+			return // already at remote root "/"
+		}
+		exited := p.remote.Base(p.path)
+		p.path = parent
+		p.pushHistory(p.currentLoc())
+		p.reloadSelect(exited, false)
+		p.ensureVisible(height)
+		return
+	}
+	parent := filepath.Dir(p.path)
+	if parent == p.path {
+		return // already at filesystem root
+	}
+	exited := filepath.Base(p.path)
+	p.path = parent
+	p.localPath = parent
+	p.pushHistory(p.currentLoc())
+	p.reloadSelect(exited, false)
+	p.ensureVisible(height)
+}
+
+// gotoDir moves the panel to a host directory and records it in history.
+func (p *panel) gotoDir(dirPath string) {
+	clean := filepath.Clean(dirPath)
+	p.archive = nil
+	p.archDir = ""
+	p.path = clean
+	p.localPath = clean
+	p.pushHistory(p.currentLoc())
+	p.reloadFresh()
+}
+
+// gotoRemoteDir moves an SFTP panel to a remote directory and records it in history.
+func (p *panel) gotoRemoteDir(dirPath string) {
+	clean := p.remote.Clean(dirPath)
+	p.path = clean
+	p.pushHistory(p.currentLoc())
+	p.reloadFresh()
+}
+
+// pushHistory appends loc to the directory history stack, truncating
+// any forward entries after histIdx (browser-style).
+func (p *panel) pushHistory(loc panelLoc) {
+	if p.histIdx < len(p.history)-1 {
+		p.history = p.history[:p.histIdx+1]
+	}
+	p.history = append(p.history, loc)
+	p.histIdx = len(p.history) - 1
+}
+
+// applyHistoryLoc restores a host, remote SFTP, or archive location from history.
+func (p *panel) applyHistoryLoc(loc panelLoc) bool {
+	if loc.netBrowse {
+		p.netBrowse = true
+		p.remote = nil
+		p.smb = nil
+		p.archive = nil
+		p.archDir = ""
+		p.reloadFresh()
+		return true
+	}
+	if loc.smb != nil {
+		p.netBrowse = false
+		p.remote = nil
+		p.archive = nil
+		p.archDir = ""
+		p.smb = loc.smb
+		if loc.smbShare == "" {
+			p.smb.unmountShare()
+			p.path = "/"
+		} else {
+			if p.smb.shareName != loc.smbShare {
+				return false
+			}
+			p.path = loc.path
+		}
+		p.reloadFresh()
+		return true
+	}
+	if loc.remote != nil {
+		p.netBrowse = false
+		p.smb = nil
+		p.remote = loc.remote
+		p.archive = nil
+		p.archDir = ""
+		p.path = loc.path
+		p.reloadFresh()
+		return true
+	}
+	if loc.archFile != "" {
+		afs := p.archive
+		if afs == nil || afs.filePath != loc.archFile {
+			var err error
+			afs, err = openArchive(loc.archFile)
+			if err != nil {
+				return false
+			}
+		}
+		p.netBrowse = false
+		p.smb = nil
+		p.remote = nil
+		p.path = filepath.Dir(loc.archFile)
+		p.archive = afs
+		p.archDir = loc.archDir
+		p.reloadFresh()
+		return true
+	}
+	p.netBrowse = false
+	p.smb = nil
+	p.remote = nil
+	p.archive = nil
+	p.archDir = ""
+	p.path = loc.path
+	p.localPath = loc.path
+	p.reloadFresh()
+	return true
+}
+
+// histBack/histFwd walk the directory history.
+func (p *panel) histBack() bool {
+	if p.histIdx == 0 {
+		return false
+	}
+	p.histIdx--
+	if !p.applyHistoryLoc(p.history[p.histIdx]) {
+		p.histIdx++
+		return false
+	}
+	return true
+}
+
+func (p *panel) histFwd() bool {
+	if p.histIdx >= len(p.history)-1 {
+		return false
+	}
+	p.histIdx++
+	if !p.applyHistoryLoc(p.history[p.histIdx]) {
+		p.histIdx--
+		return false
+	}
+	return true
+}
+
+// pageSize returns how many entries fit in one visible panel page.
+func (p *panel) pageSize(height int) int {
+	if height < 1 {
+		height = 1
+	}
+	if p.viewMode == viewBrief {
+		return briefCols * height
+	}
+	return height
+}
+
+// ensureVisible adjusts offset so cursor is always within the visible
+// viewport (single column in detailed views, 3 newspaper-style columns
+// scrolling in column increments in DN Brief view).
+func (p *panel) ensureVisible(height int) {
+	if p.cursor < 0 {
+		p.cursor = 0
+	}
+	if len(p.entries) == 0 {
+		p.cursor = 0
+		p.offset = 0
+		return
+	}
+	if p.cursor >= len(p.entries) {
+		p.cursor = len(p.entries) - 1
+	}
+	if height <= 0 {
+		return
+	}
+	if p.viewMode == viewBrief {
+		page := briefCols * height
+		if p.cursor < p.offset {
+			p.offset = (p.cursor / height) * height
+		}
+		if p.cursor >= p.offset+page {
+			col := p.cursor / height
+			p.offset = max(0, (col-(briefCols-1))*height)
+		}
+		if p.offset < 0 {
+			p.offset = 0
+		}
+		return
+	}
+	if p.cursor < p.offset {
+		p.offset = p.cursor
+	}
+	if p.cursor >= p.offset+height {
+		p.offset = p.cursor - height + 1
+	}
+	if p.offset < 0 {
+		p.offset = 0
+	}
+}
+
+func (p *panel) move(delta int, height int) {
+	if len(p.entries) == 0 {
+		return
+	}
+	p.cursor += delta
+	p.ensureVisible(height)
+}
+
+func (p *panel) jumpTop() {
+	p.cursor = 0
+	p.offset = 0
+}
+
+func (p *panel) jumpBottom(height int) {
+	if len(p.entries) == 0 {
+		p.cursor = 0
+		p.offset = 0
+		return
+	}
+	p.cursor = len(p.entries) - 1
+	p.ensureVisible(height)
+}
+
+// quickFind is DN-style Alt+<char> type-ahead search. Decodes UTF-8
+// runes properly and skips synthetic ".." entries.
+func (p *panel) quickFind(r rune) bool {
+	repeat := p.findCh == r
+	p.findCh = r
+	if len(p.entries) == 0 {
+		return false
+	}
+	lr := unicode.ToLower(r)
+	start := 0
+	if repeat {
+		start = p.cursor + 1
+	}
+	n := len(p.entries)
+	for i := 0; i < n; i++ {
+		idx := (start + i) % n
+		e := p.entries[idx]
+		if e.isParent || len(e.name) == 0 {
+			continue
+		}
+		first, _ := utf8.DecodeRuneInString(e.name)
+		if unicode.ToLower(first) == lr {
+			p.cursor = idx
+			return true
+		}
+	}
+	return false
+}
+
+func humanSize(n int64) string {
+	const unit = 1024
+	if n < unit {
+		return fmt.Sprintf("%dB", n)
+	}
+	div, exp := int64(unit), 0
+	for v := n / unit; v >= unit; v /= unit {
+		div *= unit
+		exp++
+	}
+	return fmt.Sprintf("%.1f%c", float64(n)/float64(div), "KMGTPE"[exp])
+}

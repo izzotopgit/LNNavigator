@@ -1,0 +1,94 @@
+# lnn
+
+An orthodox file manager for the terminal inspired by DOS Navigator
+(1991-1999, RIT Research Labs). Two panels, keyboard-driven, single Go binary.
+
+## Features
+
+- **Two-panel classic interface** — Classic Gray (default) and Classic Blue themes
+  (`F9`), top menu bar with clock, double-line frames, scrollbars, per-panel
+  footers, and floating Turbo Vision dialogs with drop shadows.
+- **Panel views & navigation** — Detailed (`Name | Size | Date`), Detailed+Ext,
+  and 3-column Brief views (`v`), optional POSIX permissions column (`a`),
+  sort modes (`s`), directory history (`[`/`]`), and `Alt+<char>` quick find.
+- **File operations** — Cancellable Copy (`F5`), Move/Rename (`F6`), Mkdir
+  (`F7`), and Delete (`F8`) with progress bars and per-file overwrite/skip/
+  append/refresh conflict dialogs.
+- **Built-in viewer & editor** — Full-screen read-only viewer (`F3`) and text
+  editor (`F4`, 1 MiB limit, save prompt on close).
+- **Archive VFS** — Browse `.zip`, `.tar`, `.tar.gz`/`.tgz`, and
+  `.tar.bz2`/`.tbz2` archives as panels, view members with `F3`, and extract
+  with `F5`.
+- **SSH/SFTP panels** — Browse, view, edit, and copy/move files over SFTP
+  (`F9 -> Connections -> SSH`), reading `~/.ssh/config` (including `Include`
+  and `ProxyJump`), saving bookmarks to `~/.ssh/lnn_config`, with optional OS
+  keyring password storage.
+- **LAN browser & SMB2/SMB3 panels** — Passive mDNS/ARP/rDNS local network
+  discovery (`F9 -> Connections -> Network -> Browse Local Network`) with
+  opt-in `/24` SMB scan (`S`), full read/write SMB2/SMB3 share browsing, and
+  OS keyring credential storage.
+
+## Build & Run
+
+```sh
+make build        # produces bin/lnn
+make test
+make run
+./bin/lnn [leftDir [rightDir]]
+```
+
+## Keys
+
+```text
+F1                 help dialog
+F2 / s             cycle sort mode (name, ext, size, date)
+v                  cycle panel view (detailed -> detailed+ext -> brief 3-col)
+a                  toggle POSIX file attributes column (Attr)
+left / right       jump column left / right in brief (3-col) view
+F3                 view file (read-only)
+F4                 edit file (F2 / Ctrl+S save, Esc close/confirm)
+F5                 copy / extract to other panel
+F6                 move to other panel (rename if same dir)
+F7                 make directory
+F8                 delete (danger confirm, default No)
+F9                 open top pull-down menu (File / Panel / Ops / Connections / Options)
+F10 / q / Esc      quit (Esc cancels a running file op)
+Tab                switch panel
+j/k or arrows      move cursor
+PgUp/PgDown, Space page up / down
+g / G, Home / End  first / last entry
+Enter / l          open directory, archive, or share
+Backspace / h      parent directory
+[ / ]              directory history back / forward
+Alt+<char>         quick find in panel (repeat cycles matches)
+r / S              refresh / active /24 TCP:445 scan (in LAN browser)
+```
+
+## Layout
+
+```text
+cmd/lnn                    entry point & CLI args
+internal/ui/model.go       Bubble Tea model, Update router, op lifecycle
+internal/ui/panel.go       panel listing, sorting, history, quick find
+internal/ui/render.go      DN menu bar, dual framed panels, F-key bar
+internal/ui/borders.go     box-drawing glyphs & ANSI/runewidth helpers
+internal/ui/theme.go       Classic Gray & Classic Blue 256-color palettes
+internal/ui/menu.go        F9 pull-down top menu & cascading submenus
+internal/ui/popup.go       composited Turbo Vision dialogs & drop shadows
+internal/ui/viewer.go      F3 viewer & F4 editor
+internal/ui/fsops.go       TUI-free cross-FS copy/move/delete with cancellation
+internal/ui/archive.go     read-only zip/tar Archive VFS
+internal/ui/vfs.go         fileSystem interface, localFS, and SFTP remoteFS
+internal/ui/sshconfig.go   OpenSSH config parser, key scanner, lnn_config writer
+internal/ui/ssh_ui.go      SSH Quick Connect, host-key & password dialogs
+internal/ui/netbrowse.go   passive mDNS/ARP/rDNS & active /24 SMB LAN scanner
+internal/ui/smbconfig.go   SMB bookmarks & OS keyring credential store
+internal/ui/smbfs.go       SMB2/SMB3 session & share VFS
+internal/ui/net_ui.go      SMB Credentials & Quick Connect dialogs
+```
+
+## License
+
+Licensed under the [GNU General Public License v3.0](LICENSE).
+
+Written in Go with [Bubble Tea](https://github.com/charmbracelet/bubbletea).
