@@ -726,7 +726,7 @@ func (m *model) openHelpPopup() {
 			"Enter, l       Open dir/archive  h/BS Parent / exit arc",
 			"[ / ]          History back/fwd  Alt+ch Quick find",
 			"F2, s          Cycle sort        v    Cycle panel view",
-			"a              Toggle Attr col   F9   Menu (SSH/FTP/Net)",
+			"a              Toggle Attr col   F9   Menu (SSH/FTP/Cloud/Net)",
 			"r / S (in net) Passive refresh / Active /24 SMB scan",
 			"F3 / F4        View / Edit (F7 or / search, n/N/F8/F6 next)",
 			"F5 / F6        Copy / Move or Rename (with overwrite options)",

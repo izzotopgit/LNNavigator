@@ -145,6 +145,11 @@ var menuGroups = []menuGroup{
 				subItems: func(m *model) []menuEntry { return m.buildFTPSubmenu() },
 			},
 			{
+				label:    "Cloud (rclone)",
+				hotkey:   'c',
+				subItems: func(m *model) []menuEntry { return m.buildCloudSubmenu() },
+			},
+			{
 				label:    "Network",
 				hotkey:   'n',
 				subItems: func(m *model) []menuEntry { return m.buildNetworkSubmenu() },
@@ -266,7 +271,7 @@ func (m *model) buildSSHSubmenu() []menuEntry {
 				shortcut: hint,
 				checked: func(m *model) bool {
 					p := m.panels[m.active]
-					return p.remote != nil && p.remote.alias == host.Name
+					return p.remote != nil && !p.remote.isCloud() && p.remote.alias == host.Name
 				},
 				run: func(m *model) (tea.Model, tea.Cmd) {
 					return m, m.startSSHConnect(sshConnectRequest{Host: host})

@@ -60,6 +60,12 @@ type model struct {
 	ftpCreds     smbCredStore
 	ftpDial      ftpDialFunc
 
+	// Cloud (rclone) hooks (injectable for tests)
+	cloudLookPath   cloudLookPathFunc
+	cloudList       cloudListFunc
+	cloudDial       cloudDialFunc
+	cloudConfigExec cloudConfigExecFunc
+
 	// background file operation / SSH / SMB / LAN scan state
 	busy             bool
 	opLabel          string // "copying", "moving", "deleting", "connecting", "scanning"
@@ -285,6 +291,12 @@ func (m *model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case ftpConnectDoneMsg:
 		return m.finishFTPConnect(msg.ftp, msg.err)
+
+	case cloudConnectDoneMsg:
+		return m.finishCloudConnect(msg.remote, msg.err)
+
+	case cloudConfigDoneMsg:
+		return m.finishCloudConfig(msg)
 
 	case shellExecDoneMsg:
 		return m.finishShellExec(msg)
