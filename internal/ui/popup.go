@@ -9,6 +9,7 @@ import (
 	"unicode/utf8"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/izzotopgit/lnn/internal/appinfo"
 	"github.com/mattn/go-runewidth"
 )
 
@@ -694,7 +695,7 @@ func hardWrapWord(s string, maxW int) []string {
 func (m *model) openHelpPopup() {
 	m.pop = &popup{
 		kind:      popInfo,
-		title:     "LN Navigator — Keys",
+		title:     fmt.Sprintf("%s %s — Keys", appinfo.Name, appinfo.DisplayVersion()),
 		alignLeft: true,
 		body: []string{
 			"Tab            Switch panel",
@@ -712,6 +713,27 @@ func (m *model) openHelpPopup() {
 			"Alt+Enter      Paste filename    Alt+T/P/O Paste tags/dirs",
 			"F10, q, Esc    Quit (Esc cancels op / exits cmd line)",
 			"Mouse          Click/DblClick, RClick tag, Wheel, Menu/F-bar",
+		},
+		buttons: []string{"OK"},
+		sel:     0,
+	}
+}
+
+// openAboutPopup opens the classic DN-style About dialog with version,
+// developer, license, and source repository details.
+func (m *model) openAboutPopup() {
+	m.pop = &popup{
+		kind:  popInfo,
+		title: "About",
+		body: []string{
+			fmt.Sprintf("%s %s", appinfo.Name, appinfo.DisplayVersion()),
+			"",
+			appinfo.Description,
+			"Inspired by DOS Navigator (1991-1999)",
+			"",
+			appinfo.Copyright,
+			"License: " + appinfo.License,
+			appinfo.RepoURL,
 		},
 		buttons: []string{"OK"},
 		sel:     0,

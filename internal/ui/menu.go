@@ -6,6 +6,7 @@ import (
 	"unicode"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/izzotopgit/lnn/internal/appinfo"
 	"github.com/mattn/go-runewidth"
 )
 
@@ -62,7 +63,6 @@ var menuGroups = []menuGroup{
 			{label: "Toggle output", hotkey: 'o', shortcut: "Ctrl+O", run: func(m *model) (tea.Model, tea.Cmd) { return m, m.openOutputScreen() }},
 			{label: "Subshell", hotkey: 's', run: func(m *model) (tea.Model, tea.Cmd) { return m, m.openSubshell() }},
 			{sep: true},
-			{label: "Help", hotkey: 'h', shortcut: "F1", run: func(m *model) (tea.Model, tea.Cmd) { m.openHelpPopup(); return m, nil }},
 			{label: "Quit", hotkey: 'q', shortcut: "F10", run: func(m *model) (tea.Model, tea.Cmd) { m.closeAllRemotes(); m.quitting = true; return m, tea.Quit }},
 		},
 	},
@@ -178,6 +178,21 @@ var menuGroups = []menuGroup{
 			{
 				label: "Export theme...", hotkey: 'e',
 				run: func(m *model) (tea.Model, tea.Cmd) { m.startExportTheme(); return m, nil },
+			},
+		},
+	},
+	{
+		title:  "Help",
+		hotkey: 'h',
+		items: []menuEntry{
+			{
+				label: "Key reference", hotkey: 'k', shortcut: "F1",
+				run: func(m *model) (tea.Model, tea.Cmd) { m.openHelpPopup(); return m, nil },
+			},
+			{sep: true},
+			{
+				label: "About LN Navigator...", hotkey: 'a',
+				run: func(m *model) (tea.Model, tea.Cmd) { m.openAboutPopup(); return m, nil },
 			},
 		},
 	},
@@ -618,12 +633,17 @@ func (m *model) menuBarRow(w int) string {
 	if m.now != nil {
 		clock = m.now().Format("15:04")
 	}
-	rightText := fmt.Sprintf("LN Navigator  %s ", clock)
-	rightW := runewidth.StringWidth(rightText)
-
-	if leftW+rightW <= w {
-		pad := strings.Repeat(" ", w-leftW-rightW)
-		return left.String() + pad + rightText + sgrReset
+	rightCandidates := []string{
+		fmt.Sprintf("%s %s  %s ", appinfo.Name, appinfo.DisplayVersion(), clock),
+		fmt.Sprintf("%s  %s ", appinfo.Name, clock),
+		fmt.Sprintf("%s ", clock),
+	}
+	for _, rightText := range rightCandidates {
+		rightW := runewidth.StringWidth(rightText)
+		if leftW+rightW <= w {
+			pad := strings.Repeat(" ", w-leftW-rightW)
+			return left.String() + pad + rightText + sgrReset
+		}
 	}
 	return padVis(truncateVis(left.String(), w), w) + sgrReset
 }

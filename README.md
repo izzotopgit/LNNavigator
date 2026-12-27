@@ -46,7 +46,7 @@ An orthodox file manager for the terminal inspired by DOS Navigator
 make build        # produces bin/lnn
 make test
 make run
-./bin/lnn [--theme <name>] [--config-dir <dir>] [leftDir [rightDir]]
+./bin/lnn [--version] [--theme <name>] [--config-dir <dir>] [leftDir [rightDir]]
 ```
 
 ## Keys
@@ -65,7 +65,7 @@ F7                 make directory
 F8                 delete (danger confirm, default No)
 Insert / Ctrl+T    tag/untag focused item and move down (right-click also tags)
 + / - / *          select by mask / unselect by mask / invert file selection
-F9                 open top pull-down menu (File / Panel / Ops / Connections / Options)
+F9                 open top pull-down menu (File / Panel / Ops / Connections / Options / Help)
 F10 / q / Esc      quit (Esc cancels a running file op)
 Tab                switch panel
 j/k or arrows      move cursor
@@ -83,6 +83,7 @@ Mouse              click/double-click, wheel, scrollbar drag, header sort, menu/
 
 ```text
 cmd/lnn                    entry point & CLI args
+internal/appinfo           version, author, and license metadata
 internal/ui/model.go       Bubble Tea model, Update router, op lifecycle
 internal/ui/mouse.go       TUI mouse hit-testing & handlers (panels, menus, dialogs, viewer)
 internal/ui/panel.go       panel listing, sorting, history, quick find
@@ -105,8 +106,13 @@ internal/ui/smbfs.go       SMB2/SMB3 session & share VFS
 internal/ui/net_ui.go      SMB Credentials & Quick Connect dialogs
 ```
 
+## Author
+
+Sergey Kudryavtsev ([@izzotopgit](https://github.com/izzotopgit))
+
 ## License
 
+Copyright (c) 2026 Sergey Kudryavtsev (@izzotopgit).
 Licensed under the [GNU General Public License v3.0](LICENSE).
 
 Written in Go with [Bubble Tea](https://github.com/charmbracelet/bubbletea).

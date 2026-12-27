@@ -195,6 +195,7 @@ func TestConfigRoundTripAndStartupApply(t *testing.T) {
 
 	// Switch to custom Forest theme via Options -> Themes submenu.
 	drive(m, keyType(tea.KeyF9))
+	drive(m, tea.KeyMsg{Type: tea.KeyLeft}) // Help
 	drive(m, tea.KeyMsg{Type: tea.KeyLeft}) // Options
 	drive(m, keyRune('t'))                  // open Themes submenu
 	if m.menu == nil || !m.menu.subOpen {
@@ -209,6 +210,7 @@ func TestConfigRoundTripAndStartupApply(t *testing.T) {
 
 	// Save settings via F9 -> Options -> hotkey 's'.
 	drive(m, keyType(tea.KeyF9))
+	drive(m, tea.KeyMsg{Type: tea.KeyLeft}) // Help
 	drive(m, tea.KeyMsg{Type: tea.KeyLeft}) // Options
 	drive(m, keyRune('s'))                  // Save settings
 
@@ -286,7 +288,8 @@ func TestExportThemeAndLiveReloadViaMenu(t *testing.T) {
 
 	// Open F9 -> Options -> Export theme... ('e').
 	drive(m, keyType(tea.KeyF9))
-	drive(m, tea.KeyMsg{Type: tea.KeyLeft})
+	drive(m, tea.KeyMsg{Type: tea.KeyLeft}) // Help
+	drive(m, tea.KeyMsg{Type: tea.KeyLeft}) // Options
 	drive(m, keyRune('e'))
 	if m.pop == nil || m.pop.kind != popInput || m.pop.title != "Export Theme" {
 		t.Fatalf("expected Export Theme input popup, got %+v", m.pop)
@@ -315,6 +318,7 @@ func TestExportThemeAndLiveReloadViaMenu(t *testing.T) {
 		t.Fatal(err)
 	}
 	drive(m, keyType(tea.KeyF9))
+	drive(m, tea.KeyMsg{Type: tea.KeyLeft}) // Help
 	drive(m, tea.KeyMsg{Type: tea.KeyLeft}) // Options
 	drive(m, keyRune('t'))                  // Themes submenu
 	drive(m, keyRune('r'))                  // Reload themes
@@ -339,6 +343,7 @@ func TestOptionsThemesSubmenuLayout80x24(t *testing.T) {
 	m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
 
 	drive(m, keyType(tea.KeyF9))
+	drive(m, tea.KeyMsg{Type: tea.KeyLeft}) // Help
 	drive(m, tea.KeyMsg{Type: tea.KeyLeft}) // Options
 	drive(m, keyRune('t'))                  // Themes submenu
 

@@ -1,5 +1,6 @@
-VERSION ?= 0.1.0-dev
-LDFLAGS := -ldflags "-X main.version=$(VERSION)"
+# Leave VERSION empty to use internal/appinfo.Version directly; pass
+# VERSION=X.Y.Z to override at link time (e.g. for CI/release builds).
+LDFLAGS := $(if $(VERSION),-ldflags "-X github.com/izzotopgit/lnn/internal/appinfo.Version=$(VERSION)")
 
 .PHONY: build run test vet clean install
 

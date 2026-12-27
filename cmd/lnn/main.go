@@ -8,11 +8,9 @@ import (
 	"path/filepath"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/izzotopgit/lnn/internal/appinfo"
 	"github.com/izzotopgit/lnn/internal/ui"
 )
-
-// version is overridden at build time via -ldflags "-X main.version=X.Y.Z"
-var version = "dev"
 
 func resolveStartDir(arg, fallback string) string {
 	if arg == "" {
@@ -29,13 +27,14 @@ func resolveStartDir(arg, fallback string) string {
 }
 
 func main() {
-	showVersion := flag.Bool("version", false, "print version and exit")
+	showVersion := flag.Bool("version", false, "print version and author information and exit")
+	flag.BoolVar(showVersion, "v", false, "shorthand for --version")
 	themeName := flag.String("theme", "", "theme name to use on startup")
 	configDir := flag.String("config-dir", "", "configuration directory (default: ~/.config/lnn)")
 	flag.Parse()
 
 	if *showVersion {
-		fmt.Printf("lnn %s\n", version)
+		fmt.Print(appinfo.CLIVersion())
 		return
 	}
 
