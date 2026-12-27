@@ -427,11 +427,7 @@ func (m *model) panelEntryRow(i, row, pw, lh int) string {
 				continue
 			}
 			e := p.entries[cIdx]
-			display := e.name
-			if e.isDir && !e.isParent {
-				display += "/"
-			}
-			cell := fit(display, cw)
+			cell := fit(e.name, cw)
 			isTagged := p.isTagged(e.name)
 			if cIdx == p.cursor && i == m.active {
 				curStyle := t.Cursor
@@ -487,9 +483,6 @@ func (m *model) panelEntryRow(i, row, pw, lh int) string {
 
 	if !lay.ok {
 		display := e.name
-		if e.isDir && !e.isParent {
-			display += "/"
-		}
 		if !e.isDir && e.size > 0 {
 			display += " " + humanSize(e.size)
 		}
@@ -502,16 +495,9 @@ func (m *model) panelEntryRow(i, row, pw, lh int) string {
 
 	cells := make([]string, 0, 5)
 	if lay.extW == 0 {
-		display := e.name
-		if e.isDir && !e.isParent {
-			display += "/"
-		}
-		cells = append(cells, fit(display, lay.nameW))
+		cells = append(cells, fit(e.name, lay.nameW))
 	} else {
 		stem, ext := splitNameExt(e.name, e.isDir)
-		if e.isDir && !e.isParent {
-			stem += "/"
-		}
 		cells = append(cells, fit(stem, lay.nameW), fit(ext, lay.extW))
 	}
 	cells = append(cells, formatSizeCell(e, lay.sizeW))
@@ -706,9 +692,6 @@ func (m *model) panelFooterRow(i, pw int) string {
 		return t.Border + boxVert + t.FooterBase + fit(info, iw) + t.Border + boxVert + sgrReset
 	}
 	left := " " + e.name
-	if e.isDir && !e.isParent {
-		left += "/"
-	}
 	var meta string
 	switch {
 	case e.isParent:

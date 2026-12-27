@@ -1175,7 +1175,7 @@ func (m *model) commitMkdir(p *popup) (tea.Model, tea.Cmd) {
 			m.openErrorPopup("SMB Error", "mkdir: "+err.Error())
 		}
 	} else {
-		m.message = "created " + name + "/"
+		m.message = "created " + name
 		ap.reloadSelect(name, false)
 		ap.ensureVisible(m.listHeight())
 		// Refresh opposite panel too if it shows the same FS and directory.
