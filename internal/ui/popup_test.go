@@ -542,7 +542,8 @@ func TestProgressPopupRenders(t *testing.T) {
 		"█", "░", "50.0%",
 		"2.0M / 4.0M",
 		"512.0K/s",
-		"00:04",
+		"Elapsed: 00:04",
+		"ETA: 00:04",
 		"[ Cancel ]",
 	} {
 		if !strings.Contains(plainView, want) {
@@ -589,6 +590,8 @@ func TestProgressPopupRenders(t *testing.T) {
 		"File", "25.0%",
 		"Total", "60.0%",
 		"Files: 2 / 5",
+		"Elapsed: 00:04",
+		"ETA: 00:03",
 		"[ Cancel ]",
 	} {
 		if !strings.Contains(multiView, want) {
@@ -601,7 +604,7 @@ func TestProgressPopupRenders(t *testing.T) {
 		}
 	}
 
-	// 3. Delete progress shows Delete title, active entry path, item counter, and no "to" row.
+	// 3. Delete progress shows Delete title, active entry path, item counter, elapsed + ETA, and no "to" row.
 	m.opLabel = "deleting"
 	m.opSubj = "old_tree"
 	m.opCurSrc = "/tmp/old_tree/sub/stale.log"
@@ -610,9 +613,33 @@ func TestProgressPopupRenders(t *testing.T) {
 	m.opFilesDone, m.opFilesTotal = 3, 10
 
 	delView := stripSGR(m.View())
-	for _, want := range []string{"Delete", "Deleting", "/tmp/old_tree/sub/stale.log", "30.0%", "Items: 3 / 10", "[ Cancel ]"} {
+	for _, want := range []string{"Delete", "Deleting", "/tmp/old_tree/sub/stale.log", "30.0%", "Items: 3 / 10", "Elapsed: 00:04", "ETA: 00:10", "[ Cancel ]"} {
 		if !strings.Contains(delView, want) {
 			t.Errorf("delete progress popup missing %q:\n%s", want, delView)
+		}
+	}
+
+	// 3b. Network scan and indeterminate connect windows also show Elapsed + ETA.
+	m.opLabel = "scanning"
+	m.opSubj = "local /24 SMB"
+	m.opCurSrc = ""
+	m.opDoneN, m.opTotalN = 64, 254
+	m.opStart = now.Add(-3 * time.Second)
+	scanView := stripSGR(m.View())
+	for _, want := range []string{"Network Scan", "Hosts: 64 / 254", "Elapsed: 00:03", "ETA: 00:09"} {
+		if !strings.Contains(scanView, want) {
+			t.Errorf("scan progress popup missing %q:\n%s", want, scanView)
+		}
+	}
+
+	m.opLabel = "connecting"
+	m.opSubj = "prod-web"
+	m.opDoneN, m.opTotalN = 0, 0
+	m.opStart = now.Add(-2 * time.Second)
+	connView := stripSGR(m.View())
+	for _, want := range []string{"SSH Connect", "prod-web", "Working…", "Elapsed: 00:02", "ETA: --:--"} {
+		if !strings.Contains(connView, want) {
+			t.Errorf("connect progress popup missing %q:\n%s", want, connView)
 		}
 	}
 

@@ -2,6 +2,7 @@ package ui
 
 import (
 	"fmt"
+	"math"
 	"strings"
 	"time"
 	"unicode"
@@ -1129,6 +1130,28 @@ func formatElapsed(d time.Duration) string {
 	return fmt.Sprintf("%02d:%02d", min, sec)
 }
 
+// formatETA estimates the remaining duration from done/total progress
+// and elapsed time. Returns "--:--" until enough progress has elapsed.
+func formatETA(done, total int64, elapsed time.Duration) string {
+	if total <= 0 || done <= 0 || elapsed < 200*time.Millisecond {
+		return "--:--"
+	}
+	if done >= total {
+		return "00:00"
+	}
+	rem := float64(total - done)
+	rate := float64(done) / elapsed.Seconds()
+	if rate <= 0 {
+		return "--:--"
+	}
+	etaSecs := math.Ceil(rem / rate)
+	const maxETASecs = 99*3600 + 59*60 + 59
+	if math.IsNaN(etaSecs) || math.IsInf(etaSecs, 0) || etaSecs > maxETASecs {
+		return "--:--"
+	}
+	return formatElapsed(time.Duration(etaSecs) * time.Second)
+}
+
 // renderProgressGauge draws a DN-styled colored block bar (█ fill over
 // ░ track) of width barW, restoring normal DialogBase styling afterwards.
 func (m *model) renderProgressGauge(done, total int64, barW int) string {
@@ -1273,7 +1296,18 @@ func (m *model) buildProgressBoxLayout(maxScreenW int) ([]string, int, dialogHit
 		lines = append(lines, normal+centerVis(status, innerW))
 	}
 
-	// Optional elapsed / speed / counts footer separated by a crisp DN rule.
+	// Compute elapsed time and ETA across all progress windows.
+	var etaDone, etaTotal int64
+	if isFileTransfer {
+		if m.opTotalN > 0 {
+			etaDone, etaTotal = m.opDoneN, m.opTotalN
+		} else if m.opFilesTotal > 0 {
+			etaDone, etaTotal = int64(m.opFilesDone), int64(m.opFilesTotal)
+		}
+	} else if m.opTotalN > 0 {
+		etaDone, etaTotal = m.opDoneN, m.opTotalN
+	}
+
 	var elapsed time.Duration
 	hasElapsed := false
 	if !m.opStart.IsZero() {
@@ -1303,13 +1337,24 @@ func (m *model) buildProgressBoxLayout(maxScreenW int) ([]string, int, dialogHit
 	} else if m.opLabel == "scanning" && m.opTotalN > 0 {
 		leftStats = append(leftStats, fmt.Sprintf("Hosts: %d / %d", m.opDoneN, m.opTotalN))
 	}
+
+	elapsedStr := "--:--"
+	etaStr := "--:--"
 	if hasElapsed {
-		rightStats = append(rightStats, formatElapsed(elapsed))
+		elapsedStr = formatElapsed(elapsed)
+		etaStr = formatETA(etaDone, etaTotal, elapsed)
 	}
+	timeRow := formatProgressStatsRow(
+		[]string{"Elapsed: " + elapsedStr},
+		[]string{"ETA: " + etaStr},
+		contentW,
+	)
+
+	lines = append(lines, normal+"  "+ruleStyle+strings.Repeat(boxSingleH, contentW)+normal+"  ")
 	if len(leftStats) > 0 || len(rightStats) > 0 {
-		lines = append(lines, normal+"  "+ruleStyle+strings.Repeat(boxSingleH, contentW)+normal+"  ")
 		lines = append(lines, normal+"  "+formatProgressStatsRow(leftStats, rightStats, contentW)+"  ")
 	}
+	lines = append(lines, normal+"  "+timeRow+"  ")
 
 	lines = append(lines, "")
 	var cancelBtn strings.Builder

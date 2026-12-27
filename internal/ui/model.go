@@ -14,6 +14,7 @@ import (
 
 // Messages sent by background file operations.
 type opProgressMsg struct{ progress opProgress }
+type opTickMsg struct{}
 type opConflictMsg struct {
 	info  conflictInfo
 	reply chan conflictAction
@@ -192,6 +193,12 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			m.opFileDone, m.opFileTotal = p.fileDone, p.fileTotal
 			m.opFilesDone, m.opFilesTotal = p.filesDone, p.filesTotal
+			return m, m.waitOp()
+		}
+		return m, nil
+
+	case opTickMsg:
+		if m.busy && m.pop == nil && m.opCh != nil {
 			return m, m.waitOp()
 		}
 		return m, nil
@@ -1345,15 +1352,22 @@ func (m *model) cancelOp() {
 }
 
 // waitOp returns a command that blocks until the next message from the
-// running operation arrives.
+// running operation arrives, or emits a 1-second opTickMsg so elapsed
+// time and ETA stay live even during slow network waits.
 func (m *model) waitOp() tea.Cmd {
 	ch := m.opCh
 	return func() tea.Msg {
-		msg, ok := <-ch
-		if !ok {
-			return nil
+		timer := time.NewTimer(time.Second)
+		defer timer.Stop()
+		select {
+		case msg, ok := <-ch:
+			if !ok {
+				return nil
+			}
+			return msg
+		case <-timer.C:
+			return opTickMsg{}
 		}
-		return msg
 	}
 }
 
