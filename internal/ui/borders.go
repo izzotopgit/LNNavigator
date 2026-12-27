@@ -91,6 +91,23 @@ func fit(s string, width int) string {
 	return b.String()
 }
 
+// fitRight left-pads a plain string s to width terminal columns (or
+// right-truncates if wider), using terminal display width rather than
+// byte length so Unicode glyphs like ▲/▼ align accurately.
+func fitRight(s string, width int) string {
+	if width <= 0 {
+		return ""
+	}
+	sw := runewidth.StringWidth(s)
+	if sw == width {
+		return s
+	}
+	if sw < width {
+		return strings.Repeat(" ", width-sw) + s
+	}
+	return fit(s, width)
+}
+
 // fitLeft left-truncates a plain string s to width terminal columns,
 // preserving the tail (so the leaf directory/filename stays visible),
 // and right-pads with spaces when shorter.

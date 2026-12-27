@@ -73,6 +73,7 @@ type themeColors struct {
 	Border        colorStyle `json:"border,omitempty"`
 	Divider       colorStyle `json:"divider,omitempty"`
 	Header        colorStyle `json:"header,omitempty"`
+	HeaderSort    colorStyle `json:"header_sort,omitempty"`
 	TitleActive   colorStyle `json:"title_active,omitempty"`
 	TitleInactive colorStyle `json:"title_inactive,omitempty"`
 	Cursor        colorStyle `json:"cursor,omitempty"`
@@ -140,7 +141,8 @@ var (
 			Border:        colorStyle{FG: "255", Bold: boolPtr(true)},
 			Divider:       colorStyle{FG: "248"},
 			Header:        colorStyle{FG: "226", Bold: boolPtr(true)},
-			TitleActive:   colorStyle{FG: "black", BG: "37"},
+			HeaderSort:    colorStyle{FG: "87", Bold: boolPtr(true)},
+			TitleActive:   colorStyle{FG: "255", BG: "23", Bold: boolPtr(true)},
 			TitleInactive: colorStyle{FG: "252"},
 			Cursor:        colorStyle{FG: "black", BG: "37"},
 			CursorTagged:  colorStyle{FG: "226", BG: "37", Bold: boolPtr(true)},
@@ -192,7 +194,8 @@ var (
 			Border:        colorStyle{FG: "51", Bold: boolPtr(true)},
 			Divider:       colorStyle{FG: "45"},
 			Header:        colorStyle{FG: "226", Bold: boolPtr(true)},
-			TitleActive:   colorStyle{FG: "black", BG: "37"},
+			HeaderSort:    colorStyle{FG: "255", Bold: boolPtr(true)},
+			TitleActive:   colorStyle{FG: "255", BG: "23", Bold: boolPtr(true)},
 			TitleInactive: colorStyle{FG: "51"},
 			Cursor:        colorStyle{FG: "black", BG: "37"},
 			CursorTagged:  colorStyle{FG: "226", BG: "37", Bold: boolPtr(true)},
@@ -350,6 +353,7 @@ func mergeThemeColors(base, over themeColors) themeColors {
 	out.Border = mergeStyle(out.Border, over.Border)
 	out.Divider = mergeStyle(out.Divider, over.Divider)
 	out.Header = mergeStyle(out.Header, over.Header)
+	out.HeaderSort = mergeStyle(out.HeaderSort, over.HeaderSort)
 	out.TitleActive = mergeStyle(out.TitleActive, over.TitleActive)
 	out.TitleInactive = mergeStyle(out.TitleInactive, over.TitleInactive)
 	out.Cursor = mergeStyle(out.Cursor, over.Cursor)
@@ -453,6 +457,7 @@ func compileThemeFile(spec themeFile) (Theme, themeFile, error) {
 		{&t.Border, "border", merged.Border, merged.PanelBG, false, false},
 		{&t.Divider, "divider", merged.Divider, merged.PanelBG, false, false},
 		{&t.Header, "header", merged.Header, merged.PanelBG, false, false},
+		{&t.HeaderSort, "header_sort", merged.HeaderSort, merged.PanelBG, false, false},
 		{&t.TitleActive, "title_active", merged.TitleActive, "", false, false},
 		{&t.TitleInactive, "title_inactive", merged.TitleInactive, merged.PanelBG, false, false},
 		{&t.Cursor, "cursor", merged.Cursor, "", false, false},

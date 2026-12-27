@@ -255,9 +255,19 @@ func (m *model) panelTopBorder(i, pw int) string {
 	return t.Border + leftSeg + titleStyle + badge + t.Border + rightSeg + sgrReset
 }
 
+// sortArrow returns the direction glyph for a panel sort mode
+// (name/ext sort ascending; size/date sort descending).
+func sortArrow(mode int) string {
+	if mode == sortBySize || mode == sortByDate {
+		return "▼"
+	}
+	return "▲"
+}
+
 // panelHeaderRow draws the column header row (Name │ [Ext │] Size │
-// Date [│ Attr]) with yellow DN headers and teal highlight on the
-// active panel's sort column.
+// Date [│ Attr]) on the panel background with yellow DN headers, a
+// compact sort direction arrow, and HeaderSort accent on the active
+// panel's sorted column so it never merges with the title or cursor.
 func (m *model) panelHeaderRow(i, pw int) string {
 	t := m.theme
 	if pw < 2 {
@@ -295,15 +305,25 @@ func (m *model) panelHeaderRow(i, pw int) string {
 		return t.Border + boxVert + t.Header + fit(" Name", iw) + t.Border + boxVert + sgrReset
 	}
 
+	arrow := sortArrow(p.sortMode)
 	cells := make([]string, 0, 5)
 	hl := -1
 	if lay.brief {
 		firstHdr := "Name"
 		if p.sortMode != sortByName {
 			tag := "Name (" + sortModeNames[p.sortMode] + ")"
-			if lay.briefW[0] >= len(tag) {
+			switch {
+			case runewidth.StringWidth(tag+" "+arrow) <= lay.briefW[0]:
+				firstHdr = tag + " " + arrow
+			case runewidth.StringWidth(tag+arrow) <= lay.briefW[0]:
+				firstHdr = tag + arrow
+			case runewidth.StringWidth(tag) <= lay.briefW[0]:
 				firstHdr = tag
+			case runewidth.StringWidth("Name "+arrow) <= lay.briefW[0]:
+				firstHdr = "Name " + arrow
 			}
+		} else if runewidth.StringWidth("Name "+arrow) <= lay.briefW[0] {
+			firstHdr = "Name " + arrow
 		}
 		cells = append(cells,
 			fit(firstHdr, lay.briefW[0]),
@@ -315,13 +335,35 @@ func (m *model) panelHeaderRow(i, pw int) string {
 		}
 	} else if lay.extW == 0 {
 		nameHdr := "Name"
-		if p.sortMode == sortByExt && lay.nameW >= 10 {
-			nameHdr = "Name (ext)"
+		sizeHdr := "Size"
+		dateHdr := "Date"
+		switch p.sortMode {
+		case sortByName:
+			if lay.nameW >= 6 {
+				nameHdr = "Name " + arrow
+			}
+		case sortByExt:
+			switch {
+			case lay.nameW >= 12:
+				nameHdr = "Name (ext) " + arrow
+			case lay.nameW >= 10:
+				nameHdr = "Name (ext)"
+			case lay.nameW >= 6:
+				nameHdr = "Name " + arrow
+			}
+		case sortBySize:
+			if lay.sizeW >= 6 {
+				sizeHdr = "Size " + arrow
+			}
+		case sortByDate:
+			if lay.dateW >= 6 {
+				dateHdr = "Date " + arrow
+			}
 		}
 		cells = append(cells,
 			fit(nameHdr, lay.nameW),
-			fmt.Sprintf("%*s", lay.sizeW, "Size"),
-			fit("Date", lay.dateW),
+			fitRight(sizeHdr, lay.sizeW),
+			fit(dateHdr, lay.dateW),
 		)
 		if i == m.active {
 			switch p.sortMode {
@@ -334,11 +376,35 @@ func (m *model) panelHeaderRow(i, pw int) string {
 			}
 		}
 	} else {
+		nameHdr := "Name"
+		extHdr := "Ext"
+		sizeHdr := "Size"
+		dateHdr := "Date"
+		switch p.sortMode {
+		case sortByName:
+			if lay.nameW >= 6 {
+				nameHdr = "Name " + arrow
+			}
+		case sortByExt:
+			if lay.extW >= 5 {
+				extHdr = "Ext " + arrow
+			} else if lay.extW >= 4 {
+				extHdr = "Ext" + arrow
+			}
+		case sortBySize:
+			if lay.sizeW >= 6 {
+				sizeHdr = "Size " + arrow
+			}
+		case sortByDate:
+			if lay.dateW >= 6 {
+				dateHdr = "Date " + arrow
+			}
+		}
 		cells = append(cells,
-			fit("Name", lay.nameW),
-			fit("Ext", lay.extW),
-			fmt.Sprintf("%*s", lay.sizeW, "Size"),
-			fit("Date", lay.dateW),
+			fit(nameHdr, lay.nameW),
+			fit(extHdr, lay.extW),
+			fitRight(sizeHdr, lay.sizeW),
+			fit(dateHdr, lay.dateW),
 		)
 		if i == m.active {
 			hl = p.sortMode
@@ -357,7 +423,7 @@ func (m *model) panelHeaderRow(i, pw int) string {
 			b.WriteString(div)
 		}
 		if c == hl {
-			b.WriteString(t.Cursor)
+			b.WriteString(t.HeaderSort)
 			b.WriteString(cell)
 		} else {
 			b.WriteString(t.Header)

@@ -669,3 +669,54 @@ func TestSymlinkToDirNavigable(t *testing.T) {
 		t.Fatalf("after enter symlink dir path = %q, want %q", p.path, linkPath)
 	}
 }
+
+// TestPanelHeaderDoesNotBlendWithCursorOrTitle verifies that the active
+// panel's column header stays on the panel background (using HeaderSort
+// instead of Cursor), TitleActive is distinct from Cursor, and sort
+// direction indicators keep exact row width across all modes.
+func TestPanelHeaderDoesNotBlendWithCursorOrTitle(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "sample.txt"), []byte("hello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, th := range builtinThemes {
+		if th.TitleActive == th.Cursor {
+			t.Errorf("%s: TitleActive equals Cursor (%q); path badge blends with cursor", th.Name, th.TitleActive)
+		}
+		if th.HeaderSort == th.Cursor {
+			t.Errorf("%s: HeaderSort equals Cursor (%q); header blends with cursor", th.Name, th.HeaderSort)
+		}
+		if !strings.Contains(th.HeaderSort, strings.TrimSuffix(strings.TrimPrefix(th.PanelBG, "\x1b["), "m")) {
+			t.Errorf("%s: HeaderSort %q does not share PanelBG %q", th.Name, th.HeaderSort, th.PanelBG)
+		}
+	}
+
+	m := NewModel(dir).(*model)
+	for _, width := range []int{80, 120} {
+		m.Update(tea.WindowSizeMsg{Width: width, Height: 24})
+		for _, vm := range []int{viewDetailed, viewDetailedExt, viewBrief} {
+			m.setViewMode(vm)
+			for _, sm := range []int{sortByName, sortByExt, sortBySize, sortByDate} {
+				m.setSortMode(sm)
+				lines := strings.Split(m.View(), "\n")
+				hdr := lines[2]
+				if strings.Contains(hdr, m.theme.Cursor) {
+					t.Fatalf("w=%d view=%d sort=%d: header row uses Cursor style and blends with cursor", width, vm, sm)
+				}
+				if !strings.Contains(hdr, m.theme.HeaderSort) {
+					t.Fatalf("w=%d view=%d sort=%d: header row missing HeaderSort accent", width, vm, sm)
+				}
+				wantArrow := sortArrow(sm)
+				if !strings.Contains(stripSGR(hdr), wantArrow) {
+					t.Fatalf("w=%d view=%d sort=%d: header %q missing sort arrow %q", width, vm, sm, stripSGR(hdr), wantArrow)
+				}
+				for r, ln := range lines {
+					if vw := visWidth(ln); vw != width {
+						t.Fatalf("w=%d view=%d sort=%d row %d width = %d, want %d:\n%q", width, vm, sm, r, vw, width, stripSGR(ln))
+					}
+				}
+			}
+		}
+	}
+}
