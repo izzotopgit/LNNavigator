@@ -445,6 +445,7 @@ func (m *model) commitPopup() (tea.Model, tea.Cmd) {
 func (m *model) closePopup() {
 	if m.pop != nil && m.pop.find != nil {
 		m.pop.find.stop()
+		m.saveFindResults(m.pop.find)
 	}
 	m.pop = nil
 	m.pending = pendingOp{}

@@ -76,10 +76,11 @@ type model struct {
 	smbCredsReply    chan smbCredsReply    // non-nil while SMB dial is paused on SMB Credentials dialog
 
 	// modal popup state (DN-style floating dialogs); nil = none open.
-	pop      *popup
-	pending  pendingOp
-	findSeq  uint64
-	lastFind findHistory
+	pop       *popup
+	pending   pendingOp
+	findSeq   uint64
+	lastFind  findHistory
+	savedFind *findDialogState
 
 	// top pull-down menu state (F9); nil when closed.
 	menu *menuState

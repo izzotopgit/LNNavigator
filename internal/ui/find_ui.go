@@ -152,9 +152,100 @@ func (f *findDialogState) ensureVisible(listH int) {
 	}
 }
 
-// openFindDialog opens the Alt+F7 Turbo Vision Find File dialog rooted
-// at the active panel's current directory or archive folder.
+// cloneFindSnapshot copies a completed/stopped findDialogState so it
+// can be restored later without aliasing mutable buffers or channels.
+func cloneFindSnapshot(f *findDialogState) *findDialogState {
+	if f == nil {
+		return nil
+	}
+	cp := *f
+	cp.phase = findPhaseResults
+	cp.running = false
+	cp.ch = nil
+	cp.cancel = nil
+	cp.statusMsg = ""
+	cp.errMsg = ""
+	cp.lastClickTime = time.Time{}
+	cp.maskBuf = append([]rune(nil), f.maskBuf...)
+	cp.contentBuf = append([]rune(nil), f.contentBuf...)
+	cp.results = append([]findResult(nil), f.results...)
+	return &cp
+}
+
+// saveFindResults persists non-empty search results in memory so the
+// next Alt+F7 reopens them right where the user left off.
+func (m *model) saveFindResults(f *findDialogState) {
+	if f == nil || f.phase != findPhaseResults || len(f.results) == 0 {
+		return
+	}
+	m.savedFind = cloneFindSnapshot(f)
+}
+
+// canReuseSavedFind reports whether m.savedFind has results whose
+// backing filesystem is still reachable in the current session.
+func (m *model) canReuseSavedFind() bool {
+	sf := m.savedFind
+	if sf == nil || len(sf.results) == 0 {
+		return false
+	}
+	if sf.archive != nil || sf.fs == nil || sf.fs.ID() == hostFS.ID() {
+		return true
+	}
+	for _, p := range m.panels {
+		if p != nil && !p.isVirtualBrowser() && p.fs().ID() == sf.fs.ID() {
+			return true
+		}
+	}
+	// Remote session was disconnected; drop stale results.
+	m.savedFind = nil
+	return false
+}
+
+// bindFindTarget updates f's search root from panel idx when it points
+// to a searchable filesystem or archive.
+func (m *model) bindFindTarget(f *findDialogState, idx int) bool {
+	if idx < 0 || idx >= len(m.panels) {
+		return false
+	}
+	p := m.panels[idx]
+	if p.isVirtualBrowser() {
+		return false
+	}
+	f.panelIdx = idx
+	f.rootDisplay = p.displayPath()
+	f.remotePrefix = p.remotePrefix()
+	if p.inArchive() {
+		f.archive = p.archive
+		f.rootDir = p.archDir
+		f.fs = nil
+	} else {
+		f.archive = nil
+		f.fs = p.fs()
+		f.rootDir = p.path
+	}
+	return true
+}
+
+// openFindDialog opens the Alt+F7 Turbo Vision Find File dialog. If
+// previous search results exist in this session, it reopens them
+// directly (press Alt+F7 again or 'n' for a new search).
 func (m *model) openFindDialog() {
+	if m.canReuseSavedFind() {
+		fs := cloneFindSnapshot(m.savedFind)
+		fs.ensureVisible(m.findResultsListHeight())
+		m.pop = &popup{
+			kind:       popFind,
+			title:      "Find File",
+			buttons:    []string{"Jump", "View", "New search", "Close"},
+			btnHotkeys: []rune{'j', 'v', 'n', 'c'},
+			sel:        findResBtnJump,
+			find:       fs,
+		}
+		m.pending = pendingOp{kind: "find"}
+		m.message = ""
+		return
+	}
+
 	p := m.panels[m.active]
 	if p.isVirtualBrowser() {
 		if p.netBrowse {
@@ -180,9 +271,6 @@ func (m *model) openFindDialog() {
 
 	fs := &findDialogState{
 		phase:                findPhaseForm,
-		panelIdx:             m.active,
-		rootDisplay:          p.displayPath(),
-		remotePrefix:         p.remotePrefix(),
 		focus:                findFocusMask,
 		maskBuf:              []rune(mask),
 		maskReplaceOnType:    true,
@@ -191,13 +279,7 @@ func (m *model) openFindDialog() {
 		recursive:            hist.recursive,
 		caseSensitive:        hist.caseSensitive,
 	}
-	if p.inArchive() {
-		fs.archive = p.archive
-		fs.rootDir = p.archDir
-	} else {
-		fs.fs = p.fs()
-		fs.rootDir = p.path
-	}
+	m.bindFindTarget(fs, m.active)
 
 	m.pop = &popup{
 		kind:       popFind,
@@ -234,7 +316,8 @@ func (m *model) startFindSearch(p *popup) (tea.Model, tea.Cmd) {
 	}
 	f.errMsg = ""
 
-	// Remember criteria for the next Alt+F7 in this session.
+	// Remember criteria for the next Alt+F7 in this session and replace
+	// any previously cached search results with this new run.
 	m.lastFind = findHistory{
 		mask:          mask,
 		content:       content,
@@ -242,6 +325,7 @@ func (m *model) startFindSearch(p *popup) (tea.Model, tea.Cmd) {
 		caseSensitive: f.caseSensitive,
 		initialized:   true,
 	}
+	m.savedFind = nil
 
 	f.stop()
 	m.findSeq++
@@ -393,6 +477,7 @@ func (m *model) handleFindDone(msg findDoneMsg) (tea.Model, tea.Cmd) {
 		m.pop.buttons[findResBtnStopClose] = "Close"
 		m.pop.btnHotkeys[findResBtnStopClose] = 'c'
 	}
+	m.saveFindResults(f)
 	return m, nil
 }
 
@@ -633,6 +718,10 @@ func (m *model) returnToFindForm(p *popup) {
 		return
 	}
 	f.stop()
+	m.saveFindResults(f)
+	// Refresh search root to the currently active panel so a new search
+	// starts from wherever the user navigated since the previous run.
+	m.bindFindTarget(f, m.active)
 	f.phase = findPhaseForm
 	f.focus = findFocusMask
 	f.maskReplaceOnType = true
@@ -683,10 +772,35 @@ func (m *model) jumpToSelectedFindResult(f *findDialogState) (tea.Model, tea.Cmd
 	}
 	res := f.results[f.cursor]
 	f.stop()
+	m.saveFindResults(f)
 
-	idx := f.panelIdx
-	if idx < 0 || idx >= len(m.panels) {
-		idx = m.active
+	// Prefer the currently active panel if it shares the search filesystem
+	// (or is local for local/archive results); otherwise fall back to the
+	// panel where the search originated or the sibling panel.
+	idx := -1
+	candidates := []int{m.active, f.panelIdx, 1 - m.active}
+	for _, ci := range candidates {
+		if ci < 0 || ci >= len(m.panels) {
+			continue
+		}
+		cand := m.panels[ci]
+		if cand.isVirtualBrowser() {
+			continue
+		}
+		if f.archive != nil {
+			if !cand.isRemote() {
+				idx = ci
+				break
+			}
+		} else if f.fs != nil && cand.fs().ID() == f.fs.ID() {
+			idx = ci
+			break
+		}
+	}
+	if idx < 0 {
+		m.closePopup()
+		m.message = "panel disconnected from search filesystem"
+		return m, nil
 	}
 	p := m.panels[idx]
 	m.active = idx
@@ -695,11 +809,6 @@ func (m *model) jumpToSelectedFindResult(f *findDialogState) (tea.Model, tea.Cmd
 	if f.archive != nil {
 		err = p.jumpToArchiveSelect(f.archive, res.parentDir, res.name, m.listHeight())
 	} else {
-		if p.fs().ID() != f.fs.ID() {
-			m.closePopup()
-			m.message = "panel disconnected from search filesystem"
-			return m, nil
-		}
 		err = p.jumpToDirSelect(res.parentDir, res.name, m.listHeight())
 	}
 
@@ -1005,7 +1114,7 @@ func (m *model) buildFindResultsBoxLayout(p *popup, maxScreenW int) ([]string, i
 		lines = append(lines, normal+centerVis(br, innerW))
 	}
 
-	hint := "Enter: Jump   F3: View   F4: Edit   Esc: Close"
+	hint := "Enter: Jump   F3: View   F4: Edit   n: New   Esc: Close"
 	if f.running {
 		hint = "Enter: Jump   F3: View   F4: Edit   Esc: Stop"
 	}

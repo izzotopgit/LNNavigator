@@ -293,10 +293,51 @@ func TestFindUIAltF7SearchJumpAndHistory(t *testing.T) {
 		t.Fatalf("panel path after '[' history back = %q, want %q", p.path, root)
 	}
 
-	// Reopening via Ctrl+F remembers the previous mask "*.go".
+	// Reopening via Alt+F7 opens the previous search results directly with
+	// the cursor preserved on src/sub/helper.go.
+	drive(m, keyAltF7())
+	if m.pop == nil || m.pop.find == nil {
+		t.Fatal("expected popFind on second Alt+F7")
+	}
+	if m.pop.find.phase != findPhaseResults {
+		t.Fatalf("phase on reopen = %d, want findPhaseResults", m.pop.find.phase)
+	}
+	if len(m.pop.find.results) != 2 || m.pop.find.cursor != 1 {
+		t.Fatalf("reopened results=%d cursor=%d, want 2 and 1", len(m.pop.find.results), m.pop.find.cursor)
+	}
+	if got := m.pop.find.results[m.pop.find.cursor].relPath; got != "src/sub/helper.go" {
+		t.Fatalf("reopened cursor result = %q, want src/sub/helper.go", got)
+	}
+
+	// Pressing Alt+F7 again from Results switches to New Search with the
+	// remembered mask "*.go" and root refreshed to the current active dir.
+	drive(m, keyAltF7())
+	if m.pop.find.phase != findPhaseForm || string(m.pop.find.maskBuf) != "*.go" {
+		t.Fatalf("expected findPhaseForm with mask *.go, phase=%d mask=%q", m.pop.find.phase, string(m.pop.find.maskBuf))
+	}
+	if m.pop.find.rootDir != root {
+		t.Fatalf("refreshed rootDir = %q, want %q", m.pop.find.rootDir, root)
+	}
+
+	// Esc from form without running a new search preserves previous results.
+	drive(m, keyType(tea.KeyEsc))
 	drive(m, keyType(tea.KeyCtrlF))
-	if m.pop == nil || m.pop.find == nil || string(m.pop.find.maskBuf) != "*.go" {
-		t.Fatalf("expected remembered mask *.go on reopen, got %+v", m.pop)
+	if m.pop == nil || m.pop.find == nil || m.pop.find.phase != findPhaseResults || len(m.pop.find.results) != 2 {
+		t.Fatalf("expected previous results preserved after form Esc, got %+v", m.pop)
+	}
+
+	// Running a new search with zero matches clears saved results so the
+	// next Alt+F7 opens the form instead of an empty results dialog.
+	drive(m, keyRune('n'))
+	typeString(m, "*.doesnotexist")
+	drive(m, keyType(tea.KeyEnter))
+	if len(m.pop.find.results) != 0 {
+		t.Fatalf("expected 0 results for nonexistent mask, got %d", len(m.pop.find.results))
+	}
+	drive(m, keyType(tea.KeyEsc))
+	drive(m, keyAltF7())
+	if m.pop == nil || m.pop.find == nil || m.pop.find.phase != findPhaseForm {
+		t.Fatalf("expected findPhaseForm after empty search, got %+v", m.pop)
 	}
 }
 
