@@ -156,8 +156,53 @@ var menuGroups = []menuGroup{
 				checked: func(m *model) bool { return m.themeIdx == 1 },
 				run:     func(m *model) (tea.Model, tea.Cmd) { m.setTheme(1); return m, nil },
 			},
+			{
+				label:    "Themes",
+				hotkey:   't',
+				subItems: func(m *model) []menuEntry { return m.buildThemesSubmenu() },
+			},
+			{sep: true},
+			{
+				label: "Save settings", hotkey: 's',
+				run: func(m *model) (tea.Model, tea.Cmd) { m.saveSettings(); return m, nil },
+			},
+			{
+				label: "Export theme...", hotkey: 'e',
+				run: func(m *model) (tea.Model, tea.Cmd) { m.startExportTheme(); return m, nil },
+			},
 		},
 	},
+}
+
+// buildThemesSubmenu lists all built-in and custom themes discovered in
+// <configDir>/themes/*.json, plus a live reload action.
+func (m *model) buildThemesSubmenu() []menuEntry {
+	if len(m.themes) == 0 {
+		m.themes = builtinLoadedThemes()
+	}
+	items := make([]menuEntry, 0, len(m.themes)+2)
+	for i, lt := range m.themes {
+		idx := i // capture loop index
+		hint := "custom"
+		if lt.builtin {
+			hint = "built-in"
+		}
+		items = append(items, menuEntry{
+			label:    lt.theme.Name,
+			shortcut: hint,
+			checked:  func(m *model) bool { return m.themeIdx == idx },
+			run:      func(m *model) (tea.Model, tea.Cmd) { m.setTheme(idx); return m, nil },
+		})
+	}
+	items = append(items,
+		menuEntry{sep: true},
+		menuEntry{
+			label:  "Reload themes",
+			hotkey: 'r',
+			run:    func(m *model) (tea.Model, tea.Cmd) { m.reloadThemes(true); return m, nil },
+		},
+	)
+	return items
 }
 
 // buildSSHSubmenu populates the cascading Connections -> SSH submenu:

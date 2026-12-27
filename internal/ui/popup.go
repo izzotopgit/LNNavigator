@@ -383,6 +383,8 @@ func (m *model) commitPopup() (tea.Model, tea.Cmd) {
 	switch pend.kind {
 	case "mkdir":
 		return m.commitMkdir(p)
+	case "exporttheme":
+		return m.commitExportTheme(p)
 	case "delete":
 		if p.sel == 0 {
 			return m.startDeleteOp(pend.srcFS, pend.src)

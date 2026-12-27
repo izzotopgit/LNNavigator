@@ -33,6 +33,9 @@ type model struct {
 	message  string
 	quitting bool
 
+	configDir string // user config dir (~/.config/lnn); empty on bare NewModel
+
+	themes   []loadedTheme
 	theme    Theme
 	themeIdx int
 	now      func() time.Time // clock source for top menu bar (injectable for tests)
@@ -80,14 +83,45 @@ func NewModel(startDir string) tea.Model {
 }
 
 // NewModelWithDirs builds the initial model with distinct starting
-// directories for the left and right panels.
+// directories for the left and right panels (pure defaults, no disk config).
 func NewModelWithDirs(leftDir, rightDir string) tea.Model {
+	themes := builtinLoadedThemes()
 	return &model{
 		panels:   [2]*panel{newPanel(leftDir), newPanel(rightDir)},
-		theme:    ThemeClassicGray,
+		themes:   themes,
+		theme:    themes[0].theme,
 		themeIdx: 0,
 		now:      time.Now,
 	}
+}
+
+// NewModelWithOptions builds the initial model and loads external themes
+// and persisted settings from opts.ConfigDir (defaulting to ~/.config/lnn).
+func NewModelWithOptions(leftDir, rightDir string, opts LaunchOptions) tea.Model {
+	m := NewModelWithDirs(leftDir, rightDir).(*model)
+	cfgDir := strings.TrimSpace(opts.ConfigDir)
+	if cfgDir == "" {
+		cfgDir = defaultLNNConfigDir()
+	}
+	m.configDir = cfgDir
+	m.reloadThemes(false)
+
+	if cfg, ok, err := loadAppConfig(cfgDir); err != nil {
+		m.message = "config error: " + err.Error()
+	} else if ok {
+		if warn := m.applyAppConfig(cfg); warn != "" {
+			m.message = warn
+		}
+	}
+
+	if override := strings.TrimSpace(opts.ThemeOverride); override != "" {
+		if !m.setThemeByName(override) {
+			m.message = fmt.Sprintf("theme %q not found; using %s", override, m.theme.Name)
+		} else {
+			m.message = ""
+		}
+	}
+	return m
 }
 
 func (m *model) Init() tea.Cmd { return nil }
@@ -434,19 +468,41 @@ func (m *model) toggleAttr() {
 	}
 }
 
-// setTheme selects a built-in DN palette by index.
+// setTheme selects a loaded palette by index.
 func (m *model) setTheme(idx int) {
-	if idx < 0 || idx >= len(builtinThemes) {
+	if len(m.themes) == 0 {
+		m.themes = builtinLoadedThemes()
+	}
+	if idx < 0 || idx >= len(m.themes) {
 		return
 	}
 	m.themeIdx = idx
-	m.theme = builtinThemes[idx]
+	m.theme = m.themes[idx].theme
 	m.message = "theme: " + m.theme.Name
 }
 
-// cycleTheme switches between built-in palettes (Classic Gray default, Classic Blue).
+// setThemeByName selects the first loaded theme matching name
+// (case-insensitive) and returns true if found.
+func (m *model) setThemeByName(name string) bool {
+	if len(m.themes) == 0 {
+		m.themes = builtinLoadedThemes()
+	}
+	target := strings.TrimSpace(name)
+	for i, lt := range m.themes {
+		if strings.EqualFold(lt.theme.Name, target) {
+			m.setTheme(i)
+			return true
+		}
+	}
+	return false
+}
+
+// cycleTheme switches to the next loaded palette.
 func (m *model) cycleTheme() {
-	m.setTheme((m.themeIdx + 1) % len(builtinThemes))
+	if len(m.themes) == 0 {
+		m.themes = builtinLoadedThemes()
+	}
+	m.setTheme((m.themeIdx + 1) % len(m.themes))
 }
 
 // histNav walks the active panel's directory history.
