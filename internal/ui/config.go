@@ -11,7 +11,16 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 )
 
-const appConfigFileName = "config.json"
+const (
+	appConfigFileName = "config.json"
+
+	// Default archive confirmation thresholds (MiB).
+	// 16 MiB is ~1.5-2 s on a 100 Mbit/s LAN; 0 always prompts, <0 disables.
+	defaultRemoteArchivePromptMB = 16
+	defaultLocalTarPromptMB      = 128
+)
+
+func intPtr(v int) *int { return &v }
 
 // LaunchOptions configures startup settings loading for lnn.
 type LaunchOptions struct {
@@ -30,9 +39,11 @@ type panelConfig struct {
 
 // appConfig is the on-disk JSON schema for ~/.config/lnn/config.json.
 type appConfig struct {
-	Theme string      `json:"theme,omitempty"`
-	Left  panelConfig `json:"left,omitempty"`
-	Right panelConfig `json:"right,omitempty"`
+	Theme                 string      `json:"theme,omitempty"`
+	Left                  panelConfig `json:"left,omitempty"`
+	Right                 panelConfig `json:"right,omitempty"`
+	RemoteArchivePromptMB *int        `json:"remote_archive_prompt_mb,omitempty"`
+	LocalTarPromptMB      *int        `json:"local_tar_prompt_mb,omitempty"`
 }
 
 func formatViewModeConfig(mode int) string {
@@ -129,6 +140,20 @@ func (m *model) configDirPath() string {
 	return defaultLNNConfigDir()
 }
 
+func (m *model) effectiveRemoteArchivePromptMB() int {
+	if m.remoteArchivePromptMB != nil {
+		return *m.remoteArchivePromptMB
+	}
+	return defaultRemoteArchivePromptMB
+}
+
+func (m *model) effectiveLocalTarPromptMB() int {
+	if m.localTarPromptMB != nil {
+		return *m.localTarPromptMB
+	}
+	return defaultLocalTarPromptMB
+}
+
 func (m *model) currentAppConfig() appConfig {
 	capture := func(p *panel) panelConfig {
 		return panelConfig{
@@ -137,11 +162,16 @@ func (m *model) currentAppConfig() appConfig {
 			ShowAttr: boolPtr(p.showAttr),
 		}
 	}
-	return appConfig{
-		Theme: m.theme.Name,
-		Left:  capture(m.panels[0]),
-		Right: capture(m.panels[1]),
+	cfg := appConfig{
+		Theme:                 m.theme.Name,
+		Left:                  capture(m.panels[0]),
+		Right:                 capture(m.panels[1]),
+		RemoteArchivePromptMB: intPtr(m.effectiveRemoteArchivePromptMB()),
 	}
+	if m.localTarPromptMB != nil {
+		cfg.LocalTarPromptMB = intPtr(*m.localTarPromptMB)
+	}
+	return cfg
 }
 
 func applyPanelConfig(p *panel, pc panelConfig, listH int) {
@@ -166,6 +196,13 @@ func (m *model) applyAppConfig(cfg appConfig) string {
 	lh := m.listHeight()
 	applyPanelConfig(m.panels[0], cfg.Left, lh)
 	applyPanelConfig(m.panels[1], cfg.Right, lh)
+
+	if cfg.RemoteArchivePromptMB != nil {
+		m.remoteArchivePromptMB = intPtr(*cfg.RemoteArchivePromptMB)
+	}
+	if cfg.LocalTarPromptMB != nil {
+		m.localTarPromptMB = intPtr(*cfg.LocalTarPromptMB)
+	}
 
 	if name := strings.TrimSpace(cfg.Theme); name != "" {
 		if !m.setThemeByName(name) {

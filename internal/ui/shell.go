@@ -519,14 +519,23 @@ func (m *model) executeBuiltinCD(target string, hasArg bool) {
 			return
 		}
 		prevPath := p.path
+		prevArch := p.archive
+		prevArchDir := p.archDir
+		p.archive = nil
+		p.archDir = ""
 		p.path = dest
 		p.reloadFresh()
 		if p.lastErr != nil {
 			readErr := p.lastErr
 			p.path = prevPath
+			p.archive = prevArch
+			p.archDir = prevArchDir
 			p.reload()
 			m.message = "cd: " + readErr.Error()
 			return
+		}
+		if prevArch != nil {
+			_ = prevArch.Close()
 		}
 		m.cmd.prevDir = prevPath
 		p.pushHistory(p.currentLoc())
@@ -593,6 +602,9 @@ func (m *model) executeBuiltinCD(target string, hasArg bool) {
 		p.reload()
 		m.message = "cd: " + readErr.Error()
 		return
+	}
+	if prevArch != nil {
+		_ = prevArch.Close()
 	}
 	m.cmd.prevDir = curDir
 	p.pushHistory(p.currentLoc())

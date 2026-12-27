@@ -13,8 +13,15 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
+)
+
+const (
+	// archiveProgressStep throttles byte progress callbacks while
+	// downloading or scanning large archives.
+	archiveProgressStep = 64 << 10
 )
 
 // archiveKind identifies a supported stdlib archive container format.
@@ -51,6 +58,23 @@ func isArchivePath(name string) bool {
 	return detectArchiveKind(name) != archNone
 }
 
+// archiveExtSuffix returns the normalized extension suffix for name so
+// temporary cache files preserve their archive format detection.
+func archiveExtSuffix(name string) string {
+	switch detectArchiveKind(name) {
+	case archTarGz:
+		return ".tar.gz"
+	case archTarBz2:
+		return ".tar.bz2"
+	case archZip:
+		return ".zip"
+	case archTar:
+		return ".tar"
+	default:
+		return ""
+	}
+}
+
 // archiveEntry represents a single file, directory, or symlink inside an archive.
 type archiveEntry struct {
 	fullPath  string // normalized forward-slash path, e.g. "dir/sub/file.txt"
@@ -64,13 +88,125 @@ type archiveEntry struct {
 }
 
 // archiveFS holds the indexed virtual directory tree of an archive file
-// (.zip, .tar, .tar.gz/.tgz, .tar.bz2/.tbz2). It is TUI-free so it can
-// be unit-tested independently of Bubble Tea.
+// (.zip, .tar, .tar.gz/.tgz, .tar.bz2/.tbz2). For remote archives,
+// filePath points to a temporary local cache file owned by this
+// archiveFS and removed on Close(). It is TUI-free so it can be
+// unit-tested independently of Bubble Tea.
 type archiveFS struct {
-	filePath string
-	kind     archiveKind
-	dirs     map[string][]archiveEntry // innerDir ("" = root) -> direct children
-	byPath   map[string]archiveEntry   // fullPath -> metadata
+	filePath    string
+	displayRoot string // visible archive origin, e.g. "/dir/a.zip" or "sftp://host:/a.tar.gz"
+	archiveName string // original archive filename, e.g. "a.tar.gz"
+	tempFile    bool   // true if filePath is a temp cache file removed on Close()
+	kind        archiveKind
+	dirs        map[string][]archiveEntry // innerDir ("" = root) -> direct children
+	byPath      map[string]archiveEntry   // fullPath -> metadata
+	closeOnce   sync.Once
+}
+
+// displayPath returns the visible path for innerDir inside this archive
+// (e.g. "sftp://prod:/var/app.tar.gz:/etc" or "/tmp/pack.zip:/").
+func (afs *archiveFS) displayPath(innerDir string) string {
+	root := afs.displayRoot
+	if root == "" {
+		root = afs.filePath
+	}
+	return root + ":/" + innerDir
+}
+
+// baseName returns the archive's original filename (never a temp cache name).
+func (afs *archiveFS) baseName() string {
+	if afs.archiveName != "" {
+		return afs.archiveName
+	}
+	return filepath.Base(afs.filePath)
+}
+
+// Close removes the temporary local cache file backing a remote archive.
+// Calling Close on a local archive or calling it more than once is a no-op.
+func (afs *archiveFS) Close() error {
+	if afs == nil || !afs.tempFile || afs.filePath == "" {
+		return nil
+	}
+	var err error
+	afs.closeOnce.Do(func() {
+		err = os.Remove(afs.filePath)
+		if errors.Is(err, os.ErrNotExist) {
+			err = nil
+		}
+	})
+	return err
+}
+
+// ctxProgressReader wraps an io.Reader with context cancellation and
+// throttled byte progress reporting for sequential archive scans.
+type ctxProgressReader struct {
+	ctx        context.Context
+	r          io.Reader
+	curSrc     string
+	done       int64
+	total      int64
+	lastReport int64
+	onProgress progressFunc
+}
+
+func (cr *ctxProgressReader) Read(p []byte) (int, error) {
+	if err := cr.ctx.Err(); err != nil {
+		return 0, err
+	}
+	n, err := cr.r.Read(p)
+	if n > 0 {
+		cr.done += int64(n)
+		if cr.onProgress != nil && (cr.done-cr.lastReport >= archiveProgressStep || (cr.total > 0 && cr.done >= cr.total)) {
+			cr.lastReport = cr.done
+			if perr := cr.onProgress(opProgress{
+				curSrc: cr.curSrc,
+				done:   cr.done,
+				total:  cr.total,
+			}); perr != nil {
+				return n, perr
+			}
+		}
+	}
+	if err != nil {
+		return n, err
+	}
+	return n, cr.ctx.Err()
+}
+
+// ctxProgressWriter wraps an io.Writer with context cancellation and
+// throttled byte progress reporting for remote archive downloads.
+type ctxProgressWriter struct {
+	ctx        context.Context
+	w          io.Writer
+	curSrc     string
+	done       int64
+	total      int64
+	lastReport int64
+	onProgress progressFunc
+}
+
+func (cw *ctxProgressWriter) Write(p []byte) (int, error) {
+	if err := cw.ctx.Err(); err != nil {
+		return 0, err
+	}
+	n, err := cw.w.Write(p)
+	if n > 0 {
+		cw.done += int64(n)
+		if cw.onProgress != nil && (cw.done-cw.lastReport >= archiveProgressStep || (cw.total > 0 && cw.done >= cw.total)) {
+			cw.lastReport = cw.done
+			if perr := cw.onProgress(opProgress{
+				curSrc: cw.curSrc,
+				done:   cw.done,
+				total:  cw.total,
+			}); perr != nil {
+				return n, perr
+			}
+		}
+	}
+	if err != nil {
+		return n, err
+	}
+	return n, cw.ctx.Err()
 }
 
 // normalizeArchivePath cleans an archive member path into a safe
@@ -92,29 +228,170 @@ func normalizeArchivePath(raw string) (string, bool) {
 	return cleaned, true
 }
 
-// openArchive parses an archive's directory index into memory.
+// openArchive parses a local archive's directory index into memory.
 func openArchive(filePath string) (*archiveFS, error) {
-	kind := detectArchiveKind(filePath)
+	return openArchiveContext(context.Background(), filePath, nil)
+}
+
+// openArchiveContext parses a local archive's directory index into memory
+// with context cancellation and optional progress reporting.
+func openArchiveContext(ctx context.Context, filePath string, onProgress progressFunc) (*archiveFS, error) {
+	clean := filepath.Clean(filePath)
+	return openLocalArchiveWithDisplay(ctx, clean, clean, filepath.Base(clean), onProgress)
+}
+
+func openLocalArchiveWithDisplay(ctx context.Context, filePath, displayRoot, archiveName string, onProgress progressFunc) (*archiveFS, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	kind := detectArchiveKind(archiveName)
 	if kind == archNone {
-		return nil, fmt.Errorf("unsupported archive format: %s", filepath.Base(filePath))
+		kind = detectArchiveKind(filePath)
+	}
+	if kind == archNone {
+		return nil, fmt.Errorf("unsupported archive format: %s", archiveName)
 	}
 	afs := &archiveFS{
-		filePath: filepath.Clean(filePath),
-		kind:     kind,
-		dirs:     make(map[string][]archiveEntry),
-		byPath:   make(map[string]archiveEntry),
+		filePath:    filepath.Clean(filePath),
+		displayRoot: displayRoot,
+		archiveName: archiveName,
+		kind:        kind,
+		dirs:        make(map[string][]archiveEntry),
+		byPath:      make(map[string]archiveEntry),
 	}
 
 	var err error
 	if kind == archZip {
-		err = afs.indexZip()
+		err = afs.indexZip(ctx)
 	} else {
-		err = afs.indexTar()
+		err = afs.indexTar(ctx, onProgress)
 	}
 	if err != nil {
 		return nil, err
 	}
 	afs.rebuildDirs()
+	return afs, nil
+}
+
+// openRemoteArchive streams a remote archive into a private temporary
+// cache file (0600), reporting download progress and honoring context
+// cancellation immediately, then indexes it into an archiveFS whose
+// Close() deletes the temporary file.
+func openRemoteArchive(ctx context.Context, fsys fileSystem, remotePath, displayRoot string, knownSize int64, onProgress progressFunc) (*archiveFS, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if fsys == nil {
+		return nil, errors.New("remote filesystem is nil")
+	}
+	baseName := fsys.Base(remotePath)
+	if detectArchiveKind(baseName) == archNone {
+		return nil, fmt.Errorf("unsupported archive format: %s", baseName)
+	}
+	if displayRoot == "" {
+		displayRoot = displayFSPath(fsys, remotePath)
+	}
+	totalSize := knownSize
+	if totalSize <= 0 {
+		if info, err := fsys.Stat(remotePath); err == nil && info != nil {
+			totalSize = info.Size()
+		}
+	}
+
+	tmp, err := os.CreateTemp("", "lnn-arch-*"+archiveExtSuffix(baseName))
+	if err != nil {
+		return nil, fmt.Errorf("create temp cache: %w", err)
+	}
+	tmpPath := tmp.Name()
+	tmpClosed := false
+	ok := false
+	defer func() {
+		if !tmpClosed {
+			_ = tmp.Close()
+		}
+		if !ok {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if onProgress != nil {
+		if err := onProgress(opProgress{
+			curSrc: displayRoot,
+			done:   0,
+			total:  totalSize,
+		}); err != nil {
+			return nil, err
+		}
+	}
+
+	rc, err := fsys.Open(remotePath)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, err
+	}
+	// Close the remote reader immediately when ctx is canceled so slow or
+	// stalled network reads unblock without waiting for server timeouts.
+	doneCopy := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = rc.Close()
+		case <-doneCopy:
+		}
+	}()
+
+	cw := &ctxProgressWriter{
+		ctx:        ctx,
+		w:          tmp,
+		curSrc:     displayRoot,
+		total:      totalSize,
+		onProgress: onProgress,
+	}
+	_, copyErr := io.Copy(cw, rc)
+	close(doneCopy)
+	closeErr := rc.Close()
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if copyErr != nil {
+		return nil, copyErr
+	}
+	if closeErr != nil {
+		return nil, closeErr
+	}
+	if err := tmp.Close(); err != nil {
+		tmpClosed = true
+		return nil, err
+	}
+	tmpClosed = true
+
+	var indexProg progressFunc
+	if onProgress != nil && detectArchiveKind(baseName) != archZip {
+		indexProg = func(pr opProgress) error {
+			pr.label = "opening"
+			return onProgress(pr)
+		}
+		var fileSize int64
+		if info, statErr := os.Stat(tmpPath); statErr == nil {
+			fileSize = info.Size()
+		}
+		if err := indexProg(opProgress{
+			curSrc: displayRoot,
+			done:   0,
+			total:  fileSize,
+		}); err != nil {
+			return nil, err
+		}
+	}
+
+	afs, err := openLocalArchiveWithDisplay(ctx, tmpPath, displayRoot, baseName, indexProg)
+	if err != nil {
+		return nil, err
+	}
+	afs.tempFile = true
+	ok = true
 	return afs, nil
 }
 
@@ -159,7 +436,10 @@ func (afs *archiveFS) rebuildDirs() {
 	}
 }
 
-func (afs *archiveFS) indexZip() error {
+func (afs *archiveFS) indexZip(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	zr, err := zip.OpenReader(afs.filePath)
 	if err != nil {
 		return err
@@ -167,6 +447,9 @@ func (afs *archiveFS) indexZip() error {
 	defer zr.Close()
 
 	for _, f := range zr.File {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		isDir := f.FileInfo().IsDir() || strings.HasSuffix(f.Name, "/")
 		norm, ok := normalizeArchivePath(f.Name)
 		if !ok {
@@ -208,16 +491,33 @@ func (afs *archiveFS) indexZip() error {
 // openTarStream opens the underlying file and wraps it in gzip/bzip2
 // decompression when needed, returning a tar.Reader and a closer.
 func (afs *archiveFS) openTarStream() (*tar.Reader, func() error, error) {
+	return afs.openTarStreamContext(context.Background(), nil)
+}
+
+func (afs *archiveFS) openTarStreamContext(ctx context.Context, onProgress progressFunc) (*tar.Reader, func() error, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
 	f, err := os.Open(afs.filePath)
 	if err != nil {
 		return nil, nil, err
 	}
-	var r io.Reader = f
+	var total int64
+	if info, statErr := f.Stat(); statErr == nil {
+		total = info.Size()
+	}
+	var r io.Reader = &ctxProgressReader{
+		ctx:        ctx,
+		r:          f,
+		curSrc:     afs.displayRoot,
+		total:      total,
+		onProgress: onProgress,
+	}
 	closers := []io.Closer{f}
 
 	switch afs.kind {
 	case archTarGz:
-		gz, err := gzip.NewReader(f)
+		gz, err := gzip.NewReader(r)
 		if err != nil {
 			f.Close()
 			return nil, nil, err
@@ -225,7 +525,7 @@ func (afs *archiveFS) openTarStream() (*tar.Reader, func() error, error) {
 		r = gz
 		closers = append([]io.Closer{gz}, closers...)
 	case archTarBz2:
-		r = bzip2.NewReader(f)
+		r = bzip2.NewReader(r)
 	}
 
 	cleanup := func() error {
@@ -240,19 +540,25 @@ func (afs *archiveFS) openTarStream() (*tar.Reader, func() error, error) {
 	return tar.NewReader(r), cleanup, nil
 }
 
-func (afs *archiveFS) indexTar() error {
-	tr, closeStream, err := afs.openTarStream()
+func (afs *archiveFS) indexTar(ctx context.Context, onProgress progressFunc) error {
+	tr, closeStream, err := afs.openTarStreamContext(ctx, onProgress)
 	if err != nil {
 		return err
 	}
 	defer closeStream()
 
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		hdr, err := tr.Next()
 		if errors.Is(err, io.EOF) {
 			break
 		}
 		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			return err
 		}
 		// Skip PAX extended headers and GNU metadata pseudo-entries.
@@ -662,7 +968,7 @@ func (c *copier) extractZip(ctx context.Context, afs *archiveFS, root archiveEnt
 				mode:     f.Mode(),
 			}
 		}
-		srcDisplay := filepath.Base(afs.filePath) + ":/" + entry.fullPath
+		srcDisplay := afs.baseName() + ":/" + entry.fullPath
 		if entry.isSymlink {
 			if err := c.extractSymlink(ctx, entry, srcDisplay, hostDst, relName); err != nil {
 				return err
@@ -738,7 +1044,7 @@ func (c *copier) extractTar(ctx context.Context, afs *archiveFS, root archiveEnt
 			modTime:   hdr.ModTime,
 			mode:      hdr.FileInfo().Mode(),
 		}
-		srcDisplay := filepath.Base(afs.filePath) + ":/" + entry.fullPath
+		srcDisplay := afs.baseName() + ":/" + entry.fullPath
 		if entry.isSymlink {
 			entry.mode |= os.ModeSymlink
 			if err := c.extractSymlink(ctx, entry, srcDisplay, hostDst, relName); err != nil {

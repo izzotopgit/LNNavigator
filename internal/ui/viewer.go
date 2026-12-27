@@ -135,7 +135,7 @@ func (m *model) openViewerArchiveEntry(afs *archiveFS, innerPath string, size in
 		return err
 	}
 	v := &viewer{
-		path:     afs.filePath + ":/" + innerPath,
+		path:     afs.displayPath(innerPath),
 		fileMode: mode.Perm(),
 		fileSize: size,
 		rw:       false,

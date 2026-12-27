@@ -24,6 +24,14 @@ type opDoneMsg struct {
 	stats opStats
 	err   error
 }
+type archiveOpenDoneMsg struct {
+	panelIdx int
+	fsID     string
+	dirPath  string
+	isRemote bool
+	archive  *archiveFS
+	err      error
+}
 
 // model is the top-level Bubble Tea model: two panels, theme, modal
 // popups, full-screen viewer/editor, and background file operations.
@@ -35,9 +43,11 @@ type model struct {
 	message  string
 	quitting bool
 
-	configDir string // user config dir (~/.config/lnn); empty on bare NewModel
-	homeDir   string // user home dir for "~" window title shortening
-	lastTitle string // last terminal window title emitted via OSC 2
+	configDir             string // user config dir (~/.config/lnn); empty on bare NewModel
+	homeDir               string // user home dir for "~" window title shortening
+	lastTitle             string // last terminal window title emitted via OSC 2
+	remoteArchivePromptMB *int   // MiB threshold before prompting on remote archives (nil = default 16)
+	localTarPromptMB      *int   // MiB threshold before prompting on local tar* archives (nil = default 128)
 
 	themes   []loadedTheme
 	theme    Theme
@@ -220,6 +230,10 @@ func (m *model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case opProgressMsg:
 		if m.busy {
 			p := msg.progress
+			if p.label != "" && p.label != m.opLabel {
+				m.opLabel = p.label
+				m.opStart = m.nowTime()
+			}
 			m.opDoneN, m.opTotalN = p.done, p.total
 			if p.curSrc != "" {
 				m.opCurSrc = p.curSrc
@@ -250,6 +264,9 @@ func (m *model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case opDoneMsg:
 		return m.finishOp(msg.stats, msg.err)
+
+	case archiveOpenDoneMsg:
+		return m.finishArchiveOpen(msg)
 
 	case sshHostKeyMsg:
 		if m.busy {
@@ -571,6 +588,12 @@ func (m *model) activateSelected(openFileInViewer bool) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		return m, m.startSMBMountShare(e.name)
+	}
+	if !p.inArchive() && p.cursor >= 0 && p.cursor < len(p.entries) {
+		e := p.entries[p.cursor]
+		if !e.isParent && !e.isDir && isArchivePath(e.name) {
+			return m.requestOpenArchive(m.active, e)
+		}
 	}
 	wasDir := p.cursor >= 0 && p.cursor < len(p.entries) && p.entries[p.cursor].isDir
 	if np, err := p.chdir(m.listHeight()); err != nil {
@@ -1367,6 +1390,178 @@ func (m *model) startOp(label, subj string, fn opFunc) tea.Cmd {
 		close(ch)
 	}()
 	return m.waitOp()
+}
+
+// archiveNeedsConfirm reports whether opening name (size bytes) should
+// ask for user confirmation first to prevent accidental Enter stalls.
+func (m *model) archiveNeedsConfirm(name string, size int64, isRemote bool) bool {
+	if isRemote {
+		mb := m.effectiveRemoteArchivePromptMB()
+		if mb < 0 {
+			return false
+		}
+		if mb == 0 || size < 0 {
+			return true
+		}
+		return size >= int64(mb)<<20
+	}
+	// Local .zip files only read the central directory at EOF.
+	if detectArchiveKind(name) == archZip {
+		return false
+	}
+	mb := m.effectiveLocalTarPromptMB()
+	if mb < 0 {
+		return false
+	}
+	if mb == 0 {
+		return true
+	}
+	return size >= int64(mb)<<20
+}
+
+// requestOpenArchive either opens the confirmation dialog (for large
+// remote or local tar archives) or starts opening the archive
+// asynchronously with Esc cancellation.
+func (m *model) requestOpenArchive(panelIdx int, e entry) (tea.Model, tea.Cmd) {
+	p := m.panels[panelIdx]
+	fsys := p.fs()
+	isRemote := p.isRemote()
+	archPath := fsys.Join(p.path, e.name)
+	displayRoot := displayFSPath(fsys, archPath)
+
+	size := e.size
+	if e.isSymlink {
+		if info, err := fsys.Stat(archPath); err == nil && info != nil {
+			size = info.Size()
+		} else if isRemote {
+			size = -1
+		}
+	}
+
+	if m.archiveNeedsConfirm(e.name, size, isRemote) {
+		m.openArchiveConfirmPopup(panelIdx, fsys, archPath, displayRoot, e.name, size, isRemote)
+		return m, nil
+	}
+	return m, m.startOpenArchive(panelIdx, fsys, archPath, displayRoot, size, isRemote)
+}
+
+// startOpenArchive downloads (if remote) and indexes an archive in a
+// background goroutine so Esc cancels immediately without freezing the UI.
+func (m *model) startOpenArchive(panelIdx int, fsys fileSystem, archPath, displayRoot string, size int64, isRemote bool) tea.Cmd {
+	if m.busy {
+		return nil
+	}
+	if panelIdx < 0 || panelIdx >= len(m.panels) {
+		return nil
+	}
+	if fsys == nil {
+		fsys = hostFS
+	}
+	p := m.panels[panelIdx]
+	fsID := fsys.ID()
+	dirPath := p.path
+
+	ctx, cancel := context.WithCancel(context.Background())
+	ch := make(chan tea.Msg, 8)
+	m.busy = true
+	if isRemote {
+		m.opLabel = "downloading"
+	} else {
+		m.opLabel = "opening"
+	}
+	m.opSubj = fsys.Base(archPath)
+	m.resetOpProgress()
+	m.opCurSrc = displayRoot
+	if size > 0 {
+		m.opTotalN = size
+	}
+	m.opStart = m.nowTime()
+	m.opCh = ch
+	m.opCancel = cancel
+	m.conflictReply = nil
+
+	go func() {
+		prog := func(pr opProgress) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			select {
+			case ch <- opProgressMsg{progress: pr}:
+				return ctx.Err()
+			case <-ctx.Done():
+				return ctx.Err()
+			default:
+				return ctx.Err()
+			}
+		}
+		var (
+			afs *archiveFS
+			err error
+		)
+		if isRemote {
+			afs, err = openRemoteArchive(ctx, fsys, archPath, displayRoot, size, prog)
+		} else {
+			afs, err = openArchiveContext(ctx, archPath, prog)
+		}
+		ch <- archiveOpenDoneMsg{
+			panelIdx: panelIdx,
+			fsID:     fsID,
+			dirPath:  dirPath,
+			isRemote: isRemote,
+			archive:  afs,
+			err:      err,
+		}
+		close(ch)
+	}()
+	return m.waitOp()
+}
+
+// finishArchiveOpen completes a background archive open, entering the
+// archive on the target panel or surfacing errors/cancellation cleanly.
+func (m *model) finishArchiveOpen(msg archiveOpenDoneMsg) (tea.Model, tea.Cmd) {
+	m.busy = false
+	m.opCh = nil
+	m.opCancel = nil
+	m.conflictReply = nil
+	m.opLabel, m.opSubj, m.opSelectAfter = "", "", ""
+	m.opClearTagsPanel = -1
+	m.resetOpProgress()
+
+	if msg.err != nil {
+		if msg.archive != nil {
+			_ = msg.archive.Close()
+		}
+		if errors.Is(msg.err, context.Canceled) {
+			m.message = "cancelled"
+			return m, nil
+		}
+		m.message = "archive: " + msg.err.Error()
+		if msg.isRemote {
+			m.openErrorPopup("Archive Error", msg.err.Error())
+		}
+		return m, nil
+	}
+
+	if msg.panelIdx < 0 || msg.panelIdx >= len(m.panels) {
+		if msg.archive != nil {
+			_ = msg.archive.Close()
+		}
+		return m, nil
+	}
+	p := m.panels[msg.panelIdx]
+	if p.fs().ID() != msg.fsID || p.path != msg.dirPath {
+		if msg.archive != nil {
+			_ = msg.archive.Close()
+		}
+		return m, nil
+	}
+
+	p.setArchive(msg.archive, "")
+	p.pushHistory(p.currentLoc())
+	p.reloadFresh()
+	p.ensureVisible(m.listHeight())
+	m.message = ""
+	return m, nil
 }
 
 // finishOp clears the busy state after an operation and refreshes panels.

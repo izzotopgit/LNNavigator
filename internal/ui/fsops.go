@@ -66,6 +66,7 @@ type opStats struct {
 // operation so the UI can display the active source/destination paths,
 // per-file progress, overall progress, and item counts.
 type opProgress struct {
+	label      string // optional phase label override (e.g. "downloading" -> "opening")
 	curSrc     string
 	curDst     string
 	fileDone   int64

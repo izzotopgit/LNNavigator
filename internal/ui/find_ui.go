@@ -188,7 +188,19 @@ func (m *model) canReuseSavedFind() bool {
 	if sf == nil || len(sf.results) == 0 {
 		return false
 	}
-	if sf.archive != nil || sf.fs == nil || sf.fs.ID() == hostFS.ID() {
+	if sf.archive != nil {
+		if !sf.archive.tempFile {
+			return true
+		}
+		for _, p := range m.panels {
+			if p != nil && p.archive == sf.archive {
+				return true
+			}
+		}
+		m.savedFind = nil
+		return false
+	}
+	if sf.fs == nil || sf.fs.ID() == hostFS.ID() {
 		return true
 	}
 	for _, p := range m.panels {
@@ -788,7 +800,7 @@ func (m *model) jumpToSelectedFindResult(f *findDialogState) (tea.Model, tea.Cmd
 			continue
 		}
 		if f.archive != nil {
-			if !cand.isRemote() {
+			if cand.archive == f.archive || (!f.archive.tempFile && !cand.isRemote()) {
 				idx = ci
 				break
 			}

@@ -106,20 +106,24 @@ type popup struct {
 
 // pendingOp describes the file or connection operation a popup confirms.
 type pendingOp struct {
-	kind       string     // "copy" | "move" | "extract" | "delete" | "mkdir" | "maskselect" | "conflict" | "quickconnect" | "sshhostkey" | "sshpassword"
-	srcFS      fileSystem // source filesystem (copy/move/delete)
-	dstFS      fileSystem // destination filesystem (copy/move/extract)
-	src        string     // single source path (copy/move/delete)
-	srcs       []string   // batch source paths (copy/move/delete)
-	srcDir     string     // base directory for resolving relative destinations
-	dstDir     string     // opposite panel dir (for cross-FS relative destinations)
-	name       string     // entry name or batch summary, for messages
-	archive    *archiveFS // source archive for "extract"
-	archInner  string     // normalized inner path inside archive for single "extract"
-	archInners []string   // normalized inner paths inside archive for batch "extract"
-	batch      bool       // true when operating on multiple tagged items
-	clearTags  bool       // clear active panel tags on successful copy/extract
-	selectMode bool       // maskselect: true = select (+), false = unselect (-)
+	kind        string     // "copy" | "move" | "extract" | "delete" | "mkdir" | "maskselect" | "conflict" | "openarchive" | "quickconnect" | "sshhostkey" | "sshpassword"
+	srcFS       fileSystem // source filesystem (copy/move/delete/openarchive)
+	dstFS       fileSystem // destination filesystem (copy/move/extract)
+	src         string     // single source path (copy/move/delete/openarchive)
+	srcs        []string   // batch source paths (copy/move/delete)
+	srcDir      string     // base directory for resolving relative destinations
+	dstDir      string     // opposite panel dir (for cross-FS relative destinations)
+	name        string     // entry name or batch summary, for messages
+	archive     *archiveFS // source archive for "extract"
+	archInner   string     // normalized inner path inside archive for single "extract"
+	archInners  []string   // normalized inner paths inside archive for batch "extract"
+	panelIdx    int        // target panel index for "openarchive"
+	archDisplay string     // visible archive path for "openarchive"
+	archSize    int64      // archive size in bytes for "openarchive"
+	archRemote  bool       // true when "openarchive" downloads from a remote FS
+	batch       bool       // true when operating on multiple tagged items
+	clearTags   bool       // clear active panel tags on successful copy/extract
+	selectMode  bool       // maskselect: true = select (+), false = unselect (-)
 }
 
 // buttonHotkey returns the lowercase hotkey rune for button i.
@@ -465,6 +469,12 @@ func (m *model) commitPopup() (tea.Model, tea.Cmd) {
 		return m.replyHostKey(p.sel == 0)
 	case "sshpassword":
 		return m.replyPassword(string(p.buf), p.saveChecked, true)
+	case "openarchive":
+		if p.sel == 0 {
+			return m, m.startOpenArchive(pend.panelIdx, pend.srcFS, pend.src, pend.archDisplay, pend.archSize, pend.archRemote)
+		}
+		m.message = ""
+		return m, nil
 	}
 	return m, nil
 }
@@ -609,6 +619,57 @@ func formatConflictLine(label, sizeStr string, mod time.Time, tag string) string
 		line += "  " + tag
 	}
 	return line
+}
+
+// openArchiveConfirmPopup raises a safe-default ([ Cancel ]) Turbo Vision
+// dialog before downloading a large remote archive or scanning a large
+// local tar archive.
+func (m *model) openArchiveConfirmPopup(panelIdx int, fsys fileSystem, archPath, displayRoot, name string, size int64, isRemote bool) {
+	sizeLabel := "unknown size"
+	if size >= 0 {
+		sizeLabel = humanSize(size)
+	}
+	var title string
+	var body []string
+	var buttons []string
+	var hotkeys []rune
+	if isRemote {
+		title = "Open Remote Archive"
+		body = []string{
+			fmt.Sprintf("%s (%s)", name, sizeLabel),
+			"Remote archive will be downloaded to a temp cache.",
+			"Press Esc at any time to cancel.",
+		}
+		buttons = []string{"Download", "Cancel"}
+		hotkeys = []rune{'d', 'c'}
+	} else {
+		title = "Open Large Archive"
+		body = []string{
+			fmt.Sprintf("%s (%s)", name, sizeLabel),
+			"Scanning a large tar archive may take a moment.",
+			"Press Esc at any time to cancel.",
+		}
+		buttons = []string{"Open", "Cancel"}
+		hotkeys = []rune{'o', 'c'}
+	}
+	m.pop = &popup{
+		kind:       popButtons,
+		title:      title,
+		body:       body,
+		buttons:    buttons,
+		btnHotkeys: hotkeys,
+		sel:        1, // safe default: Cancel
+	}
+	m.pending = pendingOp{
+		kind:        "openarchive",
+		srcFS:       fsys,
+		src:         archPath,
+		name:        name,
+		panelIdx:    panelIdx,
+		archDisplay: displayRoot,
+		archSize:    size,
+		archRemote:  isRemote,
+	}
 }
 
 // openButtonsPopup opens a confirmation/choice dialog with default selection.
@@ -1170,6 +1231,10 @@ func progressTitleAndVerb(opLabel string) (title, verb string) {
 		return "SMB Connect", "Connecting to"
 	case "mounting SMB":
 		return "SMB Mount", "Mounting"
+	case "downloading":
+		return "Open Archive", "Downloading remote archive"
+	case "opening":
+		return "Open Archive", "Opening archive"
 	default:
 		if opLabel == "" {
 			return "Working", "Working"
@@ -1335,6 +1400,7 @@ func (m *model) buildProgressBoxLayout(maxScreenW int) ([]string, int, dialogHit
 
 	title, verb := progressTitleAndVerb(m.opLabel)
 	isFileTransfer := m.opLabel == "copying" || m.opLabel == "moving" || m.opLabel == "extracting"
+	isByteProgress := isFileTransfer || m.opLabel == "downloading" || m.opLabel == "opening"
 
 	srcText := m.opCurSrc
 	if srcText == "" {
@@ -1395,8 +1461,8 @@ func (m *model) buildProgressBoxLayout(maxScreenW int) ([]string, int, dialogHit
 	}
 
 	var leftStats, rightStats []string
-	if isFileTransfer {
-		if m.opFilesTotal > 1 {
+	if isByteProgress {
+		if isFileTransfer && m.opFilesTotal > 1 {
 			leftStats = append(leftStats, fmt.Sprintf("Files: %d / %d", m.opFilesDone, m.opFilesTotal))
 		}
 		if m.opTotalN > 0 {
