@@ -10,6 +10,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/izzotopgit/lnn/internal/appinfo"
 	"github.com/izzotopgit/lnn/internal/ui"
+	"github.com/izzotopgit/lnn/internal/winicon"
 )
 
 func resolveStartDir(arg, fallback string) string {
@@ -53,6 +54,9 @@ func main() {
 		rightDir = resolveStartDir(args[1], leftDir)
 	}
 
+	restoreIcon := winicon.Apply()
+	defer restoreIcon()
+
 	opts := ui.LaunchOptions{
 		ConfigDir:     *configDir,
 		ThemeOverride: *themeName,
@@ -63,6 +67,7 @@ func main() {
 		tea.WithMouseCellMotion(),
 	)
 	if _, err := p.Run(); err != nil {
+		restoreIcon()
 		fmt.Fprintln(os.Stderr, "lnn:", err)
 		os.Exit(1)
 	}

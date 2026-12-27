@@ -832,9 +832,8 @@ func (m *model) finishSMBConnect(cli *smbClient, err error) (tea.Model, tea.Cmd)
 	p.history = []panelLoc{p.currentLoc()}
 	p.histIdx = 0
 	p.reloadFresh()
-	if cli.shareName != "" && p.lastErr != nil {
+	if failedShare := cli.currentShareName(); failedShare != "" && p.lastErr != nil {
 		readErr := p.lastErr
-		failedShare := cli.shareName
 		if len(cli.shares) > 0 {
 			cli.unmountShare()
 			p.history = []panelLoc{p.currentLoc()}

@@ -90,7 +90,7 @@ func (p *panel) isSMB() bool {
 // isSMBShares reports whether the panel is listing shares on an SMB host
 // (smb://host, before entering a specific share).
 func (p *panel) isSMBShares() bool {
-	return p.smb != nil && p.smb.shareName == ""
+	return p.smb != nil && p.smb.currentShareName() == ""
 }
 
 // isVirtualBrowser reports whether the panel is showing a virtual host
@@ -102,7 +102,7 @@ func (p *panel) isVirtualBrowser() bool {
 // isRemote reports whether the panel is currently backed by a remote
 // file-browsing session (SFTP or mounted SMB share).
 func (p *panel) isRemote() bool {
-	return p.remote != nil || (p.smb != nil && p.smb.shareName != "")
+	return p.remote != nil || (p.smb != nil && p.smb.currentShareName() != "")
 }
 
 // remotePrefix returns the protocol://host[/share] header prefix for
@@ -122,7 +122,7 @@ func (p *panel) fs() fileSystem {
 	if p.remote != nil {
 		return p.remote
 	}
-	if p.smb != nil && p.smb.shareName != "" {
+	if p.smb != nil && p.smb.currentShareName() != "" {
 		return p.smb
 	}
 	return hostFS
@@ -133,7 +133,7 @@ func (p *panel) currentLoc() panelLoc {
 		return panelLoc{netBrowse: true}
 	}
 	if p.smb != nil {
-		return panelLoc{path: p.path, smb: p.smb, smbShare: p.smb.shareName}
+		return panelLoc{path: p.path, smb: p.smb, smbShare: p.smb.currentShareName()}
 	}
 	if p.archive != nil {
 		return panelLoc{path: p.path, archFile: p.archive.filePath, archDir: p.archDir}
@@ -149,10 +149,7 @@ func (p *panel) displayPath() string {
 		return "net://local"
 	}
 	if p.smb != nil {
-		if p.smb.shareName == "" {
-			return p.smb.displayPrefix()
-		}
-		return p.smb.displayPrefix() + ":" + p.path
+		return p.smb.displayPathFor(p.path)
 	}
 	if p.remote != nil {
 		return p.remote.displayPrefix() + ":" + p.path
@@ -281,7 +278,7 @@ func (p *panel) reloadSelect(targetName string, keepIdx bool) {
 		p.measureColumns()
 		p.restoreCursor(targetName, keepIdx, prevCursor, prevOffset)
 		return
-	} else if p.smb != nil && p.smb.shareName != "" {
+	} else if p.smb != nil && p.smb.currentShareName() != "" {
 		// Always show ".." inside a mounted SMB share so root "/" steps back
 		// to the host share list (smb://host).
 		p.entries = append(p.entries, entry{
@@ -873,7 +870,7 @@ func (p *panel) chdir(height int) (string, error) {
 		}
 		return "", nil
 	}
-	if p.smb != nil && p.smb.shareName != "" {
+	if p.smb != nil && p.smb.currentShareName() != "" {
 		if !e.isDir {
 			if isArchivePath(e.name) {
 				return "", errors.New("copy archive locally with F5 to browse")
@@ -995,11 +992,11 @@ func (p *panel) chdirUp(height int) {
 		p.ensureVisible(height)
 		return
 	}
-	if p.smb != nil && p.smb.shareName != "" {
+	if p.smb != nil && p.smb.currentShareName() != "" {
 		parent := p.smb.Dir(p.path)
 		if parent == p.path {
 			// At share root "/": unmount share and return to smb://host share list.
-			exitedShare := p.smb.shareName
+			exitedShare := p.smb.currentShareName()
 			p.smb.unmountShare()
 			p.path = "/"
 			p.pushHistory(p.currentLoc())
@@ -1063,7 +1060,7 @@ func (p *panel) gotoRemoteDir(dirPath string) {
 func (p *panel) jumpToDirSelect(dirPath, name string, height int) error {
 	fsys := p.fs()
 	clean := fsys.Clean(dirPath)
-	if p.smb != nil && p.smb.shareName != "" && (clean == "." || clean == "") {
+	if p.smb != nil && p.smb.currentShareName() != "" && (clean == "." || clean == "") {
 		clean = "/"
 	}
 	prevPath := p.path
@@ -1144,7 +1141,7 @@ func (p *panel) applyHistoryLoc(loc panelLoc) bool {
 			p.smb.unmountShare()
 			p.path = "/"
 		} else {
-			if p.smb.shareName != loc.smbShare {
+			if p.smb.currentShareName() != loc.smbShare {
 				return false
 			}
 			p.path = loc.path

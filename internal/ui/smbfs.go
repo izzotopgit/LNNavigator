@@ -218,6 +218,14 @@ func newSMBClient(alias, host string, port int, domain, username string, sess sm
 	}
 }
 
+// currentShareName returns the mounted share name under c.mu so callers
+// reading UI paths never race with background mountShare/unmountShare calls.
+func (c *smbClient) currentShareName() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.shareName
+}
+
 // displayPrefix returns "smb://<alias>" when viewing the share list,
 // or "smb://<alias>/<share>" when a share is mounted.
 func (c *smbClient) displayPrefix() string {
@@ -225,8 +233,21 @@ func (c *smbClient) displayPrefix() string {
 	if name == "" {
 		name = c.host
 	}
-	if c.shareName != "" {
-		return "smb://" + name + "/" + c.shareName
+	if share := c.currentShareName(); share != "" {
+		return "smb://" + name + "/" + share
+	}
+	return "smb://" + name
+}
+
+// displayPathFor formats the full SMB panel path atomically with respect
+// to background share mount transitions.
+func (c *smbClient) displayPathFor(dir string) string {
+	name := c.alias
+	if name == "" {
+		name = c.host
+	}
+	if share := c.currentShareName(); share != "" {
+		return "smb://" + name + "/" + share + ":" + dir
 	}
 	return "smb://" + name
 }
@@ -298,7 +319,7 @@ func smbRelPath(p string) string {
 }
 
 // fileSystem implementation for a mounted SMB share.
-func (c *smbClient) ID() string                 { return fmt.Sprintf("smb:%d/%s", c.seq, c.shareName) }
+func (c *smbClient) ID() string                 { return fmt.Sprintf("smb:%d/%s", c.seq, c.currentShareName()) }
 func (c *smbClient) Join(elem ...string) string { return path.Join(elem...) }
 func (c *smbClient) Dir(p string) string        { return path.Dir(p) }
 func (c *smbClient) Base(p string) string       { return path.Base(p) }
