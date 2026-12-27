@@ -145,6 +145,11 @@ var menuGroups = []menuGroup{
 				subItems: func(m *model) []menuEntry { return m.buildFTPSubmenu() },
 			},
 			{
+				label:    "S3",
+				hotkey:   '3',
+				subItems: func(m *model) []menuEntry { return m.buildS3Submenu() },
+			},
+			{
 				label:    "Cloud (rclone)",
 				hotkey:   'c',
 				subItems: func(m *model) []menuEntry { return m.buildCloudSubmenu() },

@@ -25,6 +25,8 @@ const (
 	popSMBQuickConnect        // DN Quick Connect (SMB) dialog
 	popFTPCreds               // DN FTP Credentials dialog (User/Pass + Save to OS Keyring)
 	popFTPQuickConnect        // DN Quick Connect (FTP) dialog (Plain / Explicit / Implicit FTPS)
+	popS3Creds                // DN S3 Credentials dialog (AccessKey/SecretKey + Save to OS Keyring)
+	popS3QuickConnect         // DN Quick Connect (S3) dialog
 	popFind                   // DN Alt+F7 Find File criteria form & live results dialog
 )
 
@@ -97,6 +99,8 @@ type popup struct {
 	sqc           *smbQuickConnectState // state for popSMBQuickConnect
 	fc            *ftpCredsState        // state for popFTPCreds
 	fqc           *ftpQuickConnectState // state for popFTPQuickConnect
+	s3c           *s3CredsState         // state for popS3Creds
+	s3qc          *s3QuickConnectState  // state for popS3QuickConnect
 	find          *findDialogState      // state for popFind
 }
 
@@ -156,6 +160,12 @@ func (m *model) popupKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 	if p.kind == popFTPQuickConnect {
 		return m.ftpQuickConnectKey(msg)
+	}
+	if p.kind == popS3Creds {
+		return m.s3CredsKey(msg)
+	}
+	if p.kind == popS3QuickConnect {
+		return m.s3QuickConnectKey(msg)
 	}
 	if p.kind == popFind {
 		return m.findKey(msg)
@@ -405,6 +415,10 @@ func (m *model) cancelPopup() (tea.Model, tea.Cmd) {
 		m.pop = nil
 		m.pending = pendingOp{}
 		return m.replyFTPCreds(ftpCredsReply{OK: false})
+	case "s3creds":
+		m.pop = nil
+		m.pending = pendingOp{}
+		return m.replyS3Creds(s3CredsReply{OK: false})
 	}
 	m.closePopup()
 	return m, nil
@@ -726,7 +740,7 @@ func (m *model) openHelpPopup() {
 			"Enter, l       Open dir/archive  h/BS Parent / exit arc",
 			"[ / ]          History back/fwd  Alt+ch Quick find",
 			"F2, s          Cycle sort        v    Cycle panel view",
-			"a              Toggle Attr col   F9   Menu (SSH/FTP/Cloud/Net)",
+			"a              Toggle Attr col   F9   Menu (SSH/FTP/S3/Cloud)",
 			"r / S (in net) Passive refresh / Active /24 SMB scan",
 			"F3 / F4        View / Edit (F7 or / search, n/N/F8/F6 next)",
 			"F5 / F6        Copy / Move or Rename (with overwrite options)",
@@ -896,6 +910,12 @@ func (m *model) buildPopupBox(maxScreenW int) ([]string, int) {
 		}
 		if m.pop.kind == popFTPQuickConnect && m.pop.fqc != nil {
 			return m.buildFTPQuickConnectBox(m.pop, maxScreenW)
+		}
+		if m.pop.kind == popS3Creds && m.pop.s3c != nil {
+			return m.buildS3CredsBox(m.pop, maxScreenW)
+		}
+		if m.pop.kind == popS3QuickConnect && m.pop.s3qc != nil {
+			return m.buildS3QuickConnectBox(m.pop, maxScreenW)
 		}
 		if m.pop.kind == popFind && m.pop.find != nil {
 			return m.buildFindBox(m.pop, maxScreenW)

@@ -806,14 +806,16 @@ func (m *model) finishFTPConnect(ffs *ftpFS, err error) (tea.Model, tea.Cmd) {
 	}
 
 	p := m.panels[m.active]
-	if !p.netBrowse && p.remote == nil && p.smb == nil && p.ftp == nil {
+	if !p.netBrowse && p.remote == nil && p.smb == nil && p.ftp == nil && p.s3 == nil {
 		p.localPath = p.path
 	}
 	oldRemote := p.remote
 	oldSMB := p.smb
 	oldFTP := p.ftp
+	oldS3 := p.s3
 	p.remote = nil
 	p.smb = nil
+	p.s3 = nil
 	p.archive = nil
 	p.archDir = ""
 	p.netBrowse = false
@@ -832,6 +834,9 @@ func (m *model) finishFTPConnect(ffs *ftpFS, err error) (tea.Model, tea.Cmd) {
 	}
 	if oldFTP != nil && oldFTP != ffs {
 		m.closeUnusedFTP(oldFTP)
+	}
+	if oldS3 != nil {
+		m.closeUnusedS3(oldS3)
 	}
 
 	if ffs.saveWarn != "" {

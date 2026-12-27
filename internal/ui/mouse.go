@@ -588,6 +588,10 @@ func (m *model) popupMouse(msg tea.MouseMsg, w, h int) (tea.Model, tea.Cmd) {
 		return m.ftpCredsMouse(msg, p, w, h)
 	case popFTPQuickConnect:
 		return m.ftpQuickConnectMouse(msg, p, w, h)
+	case popS3Creds:
+		return m.s3CredsMouse(msg, p, w, h)
+	case popS3QuickConnect:
+		return m.s3QuickConnectMouse(msg, p, w, h)
 	case popFind:
 		return m.findMouse(msg, p, w, h)
 	}
@@ -923,6 +927,83 @@ func (m *model) ftpQuickConnectMouse(msg tea.MouseMsg, p *popup, w, h int) (tea.
 		p.sel = btnIdx
 		if btnIdx == 0 {
 			return m.commitFTPQuickConnect(fqc)
+		}
+		m.closePopup()
+		return m, nil
+	}
+	return m, nil
+}
+
+// s3CredsMouse handles clicks in the S3 Credentials dialog.
+func (m *model) s3CredsMouse(msg tea.MouseMsg, p *popup, w, h int) (tea.Model, tea.Cmd) {
+	sc := p.s3c
+	if sc == nil || msg.Action != tea.MouseActionPress || msg.Button != tea.MouseButtonLeft {
+		return m, nil
+	}
+	_, _, hit := m.buildS3CredsBoxLayout(p, w)
+	top := max(0, (h-hit.outerH)/2)
+	left := max(0, (w-hit.outerW)/2)
+	inInnerX := msg.X >= left+1 && msg.X < left+hit.outerW-1
+	boxRow := msg.Y - top
+
+	if inInnerX {
+		for _, fr := range hit.formRows {
+			if boxRow == fr.boxRow {
+				sc.focus = fr.focus
+				if fr.focus == s3cFocusSave {
+					sc.save = !sc.save
+				}
+				return m, nil
+			}
+		}
+	}
+	if btnIdx := popupButtonHit(p, hit, top, left, msg.X, msg.Y); btnIdx >= 0 {
+		sc.focus = s3cFocusButtons
+		p.sel = btnIdx
+		if btnIdx == 0 {
+			return m.commitS3Creds(sc)
+		}
+		return m.cancelPopup()
+	}
+	return m, nil
+}
+
+// s3QuickConnectMouse handles clicks in the Quick Connect (S3) dialog.
+func (m *model) s3QuickConnectMouse(msg tea.MouseMsg, p *popup, w, h int) (tea.Model, tea.Cmd) {
+	sqc := p.s3qc
+	if sqc == nil || msg.Action != tea.MouseActionPress || msg.Button != tea.MouseButtonLeft {
+		return m, nil
+	}
+	_, _, hit := m.buildS3QuickConnectBoxLayout(p, w)
+	top := max(0, (h-hit.outerH)/2)
+	left := max(0, (w-hit.outerW)/2)
+	inInnerX := msg.X >= left+1 && msg.X < left+hit.outerW-1
+	boxRow := msg.Y - top
+
+	if inInnerX {
+		for _, fr := range hit.formRows {
+			if boxRow == fr.boxRow {
+				sqc.focus = fr.focus
+				switch fr.focus {
+				case s3qcFocusPathStyle:
+					sqc.pathStyle = !sqc.pathStyle
+					sqc.errMsg = ""
+				case s3qcFocusSkipVerify:
+					sqc.skipVerify = !sqc.skipVerify
+					sqc.errMsg = ""
+				case s3qcFocusSave:
+					sqc.save = !sqc.save
+					sqc.errMsg = ""
+				}
+				return m, nil
+			}
+		}
+	}
+	if btnIdx := popupButtonHit(p, hit, top, left, msg.X, msg.Y); btnIdx >= 0 {
+		sqc.focus = s3qcFocusButtons
+		p.sel = btnIdx
+		if btnIdx == 0 {
+			return m.commitS3QuickConnect(sqc)
 		}
 		m.closePopup()
 		return m, nil

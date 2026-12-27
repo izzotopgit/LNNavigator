@@ -254,7 +254,8 @@ func (m *model) finishCloudConnect(remote *remoteFS, err error) (tea.Model, tea.
 	oldRemote := p.remote
 	oldSMB := p.smb
 	oldFTP := p.ftp
-	if oldRemote == nil && oldSMB == nil && oldFTP == nil && !p.netBrowse {
+	oldS3 := p.s3
+	if oldRemote == nil && oldSMB == nil && oldFTP == nil && oldS3 == nil && !p.netBrowse {
 		p.localPath = p.path
 	}
 	p.archive = nil
@@ -262,6 +263,7 @@ func (m *model) finishCloudConnect(remote *remoteFS, err error) (tea.Model, tea.
 	p.netBrowse = false
 	p.smb = nil
 	p.ftp = nil
+	p.s3 = nil
 	p.remote = remote
 	p.path = remote.homeDir
 	p.history = []panelLoc{p.currentLoc()}
@@ -277,6 +279,9 @@ func (m *model) finishCloudConnect(remote *remoteFS, err error) (tea.Model, tea.
 	}
 	if oldFTP != nil {
 		m.closeUnusedFTP(oldFTP)
+	}
+	if oldS3 != nil {
+		m.closeUnusedS3(oldS3)
 	}
 	m.message = "connected: " + remote.displayPrefix()
 	return m, nil
