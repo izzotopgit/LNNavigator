@@ -55,6 +55,8 @@ type Theme struct {
 	DialogBtnSelKey string // selected button hotkey (bold yellow)
 	DangerBase      string // destructive confirm (DN red bg + white text)
 	DangerBorder    string // destructive confirm border
+	ProgressFill    string // filled blocks of DN progress bar on dialog bg
+	ProgressTrack   string // unfilled track & divider of DN progress bar on dialog bg
 	Shadow          string // Turbo Vision drop shadow (dim text on near-black)
 
 	// Full-screen viewer / editor (F3/F4)
@@ -109,6 +111,8 @@ var ThemeClassicGray = Theme{
 	DialogBtnSelKey: "\x1b[1;38;5;226;48;5;37m",
 	DangerBase:      "\x1b[1;38;5;255;48;5;124m",
 	DangerBorder:    "\x1b[1;38;5;255;48;5;124m",
+	ProgressFill:    "\x1b[38;5;37;48;5;250m",
+	ProgressTrack:   "\x1b[38;5;243;48;5;250m",
 	Shadow:          "\x1b[38;5;240;48;5;232m",
 
 	ViewerBG:      "\x1b[48;5;237m",
@@ -162,6 +166,8 @@ var ThemeClassicBlue = Theme{
 	DialogBtnSelKey: "\x1b[1;38;5;226;48;5;37m",
 	DangerBase:      "\x1b[1;38;5;255;48;5;124m",
 	DangerBorder:    "\x1b[1;38;5;255;48;5;124m",
+	ProgressFill:    "\x1b[38;5;19;48;5;250m",
+	ProgressTrack:   "\x1b[38;5;243;48;5;250m",
 	Shadow:          "\x1b[38;5;240;48;5;232m",
 
 	ViewerBG:      "\x1b[48;5;18m",

@@ -648,7 +648,8 @@ func (m *model) startNetDiscover(active bool) tea.Cmd {
 	} else {
 		m.opSubj = "local network"
 	}
-	m.opDoneN, m.opTotalN = 0, 0
+	m.resetOpProgress()
+	m.opStart = m.nowTime()
 	m.opCh = ch
 	m.opCancel = cancel
 	m.conflictReply = nil
@@ -664,7 +665,7 @@ func (m *model) startNetDiscover(active bool) tea.Cmd {
 	go func() {
 		rep := func(done, total int64) {
 			select {
-			case ch <- opProgressMsg{done: done, total: total}:
+			case ch <- opProgressMsg{progress: opProgress{done: done, total: total}}:
 			case <-ctx.Done():
 			}
 		}
@@ -745,7 +746,8 @@ func (m *model) startSMBConnect(req smbDialRequest) tea.Cmd {
 	m.busy = true
 	m.opLabel = "connecting SMB"
 	m.opSubj = alias
-	m.opDoneN, m.opTotalN = 0, 0
+	m.resetOpProgress()
+	m.opStart = m.nowTime()
 	m.opCh = ch
 	m.opCancel = cancel
 	m.conflictReply = nil
@@ -880,7 +882,8 @@ func (m *model) startSMBMountShare(shareName string) tea.Cmd {
 	m.busy = true
 	m.opLabel = "mounting SMB"
 	m.opSubj = cli.alias + "/" + shareName
-	m.opDoneN, m.opTotalN = 0, 0
+	m.resetOpProgress()
+	m.opStart = m.nowTime()
 	m.opCh = ch
 	m.opCancel = cancel
 	m.conflictReply = nil
@@ -1004,7 +1007,7 @@ func (m *model) clearBusyState() {
 	m.passwordReply = nil
 	m.smbCredsReply = nil
 	m.opLabel, m.opSubj, m.opSelectAfter = "", "", ""
-	m.opDoneN, m.opTotalN = 0, 0
+	m.resetOpProgress()
 }
 
 func (m *model) closeUnusedSMB(c *smbClient) {
