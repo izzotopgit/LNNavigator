@@ -14,9 +14,12 @@ An orthodox file manager for the terminal inspired by DOS Navigator
   `Attr` preferences to `~/.config/lnn/config.json` (`F9 -> Options -> Save
   settings`), export starter themes (`Export theme...`), or reload custom
   themes live without restarting.
-- **Panel views & navigation** — Detailed (`Name | Size | Date`), Detailed+Ext,
+- **Panel views, navigation & mouse** — Detailed (`Name | Size | Date`), Detailed+Ext,
   and 3-column Brief views (`v`), optional POSIX permissions column (`a`),
-  sort modes (`s`), directory history (`[`/`]`), and `Alt+<char>` quick find.
+  sort modes (`s` or column header click), directory history (`[`/`]` or mouse
+  back/forward), `Alt+<char>` quick find, and full TUI mouse support (click,
+  double-click, scroll wheel, scrollbar drag, menus, dialogs, keybar, and
+  viewer/editor).
 - **File operations** — Cancellable Copy (`F5`), Move/Rename (`F6`), Mkdir
   (`F7`), and Delete (`F8`) with progress bars and per-file overwrite/skip/
   append/refresh conflict dialogs.
@@ -68,6 +71,7 @@ Backspace / h      parent directory
 [ / ]              directory history back / forward
 Alt+<char>         quick find in panel (repeat cycles matches)
 r / S              refresh / active /24 TCP:445 scan (in LAN browser)
+Mouse              click/double-click, wheel, scrollbar drag, header sort, menu/dialogs/keybar
 ```
 
 ## Layout
@@ -75,6 +79,7 @@ r / S              refresh / active /24 TCP:445 scan (in LAN browser)
 ```text
 cmd/lnn                    entry point & CLI args
 internal/ui/model.go       Bubble Tea model, Update router, op lifecycle
+internal/ui/mouse.go       TUI mouse hit-testing & handlers (panels, menus, dialogs, viewer)
 internal/ui/panel.go       panel listing, sorting, history, quick find
 internal/ui/render.go      DN menu bar, dual framed panels, F-key bar
 internal/ui/borders.go     box-drawing glyphs & ANSI/runewidth helpers

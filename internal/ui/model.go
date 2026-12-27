@@ -75,6 +75,13 @@ type model struct {
 	// full-screen file viewer/editor (F3/F4); nil when closed.
 	viewer    *viewer
 	cursorCol int // cursor column within the viewer's current line
+
+	// mouse interaction state (zero-value safe).
+	lastClickTime    time.Time
+	lastClickPanel   int
+	lastClickIdx     int
+	dragScrollActive bool
+	dragScrollPanel  int
 }
 
 // NewModel builds the initial model with both panels starting in startDir.
@@ -218,7 +225,12 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case smbMountDoneMsg:
 		return m.finishSMBMountShare(msg.share, msg.err)
 
+	case tea.MouseMsg:
+		return m.handleMouse(msg)
+
 	case tea.KeyMsg:
+		m.lastClickTime = time.Time{}
+		m.dragScrollActive = false
 		// The viewer is modal: while open it swallows every key.
 		if m.viewer != nil {
 			return m.viewerKey(msg)
@@ -310,57 +322,7 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 
 		case "enter", "l":
-			p := m.panels[m.active]
-			if p.netBrowse {
-				if p.cursor < 0 || p.cursor >= len(p.entries) {
-					return m, nil
-				}
-				e := p.entries[p.cursor]
-				if e.isParent {
-					m.exitNetworkToLocal(p)
-					m.message = ""
-					return m, nil
-				}
-				if e.netHost != nil {
-					h := *e.netHost
-					return m, m.startSMBConnect(smbDialRequest{
-						Alias:      h.preferredAlias(),
-						Host:       h.IP,
-						Candidates: []string{h.IP, h.LocalName, h.DNSName},
-						FromNet:    true,
-					})
-				}
-				return m, nil
-			}
-			if p.isSMBShares() {
-				if p.cursor < 0 || p.cursor >= len(p.entries) {
-					return m, nil
-				}
-				e := p.entries[p.cursor]
-				if e.isParent {
-					m.returnFromSMBShares(p)
-					return m, nil
-				}
-				return m, m.startSMBMountShare(e.name)
-			}
-			wasDir := p.cursor >= 0 && p.cursor < len(p.entries) && p.entries[p.cursor].isDir
-			if np, err := p.chdir(m.listHeight()); err != nil {
-				m.message = err.Error()
-				if wasDir || p.isSMB() {
-					title := "Directory Error"
-					if p.isSMB() {
-						title = "SMB Error"
-					} else if p.remote != nil {
-						title = "SFTP Error"
-					}
-					m.openErrorPopup(title, err.Error())
-				}
-			} else if np != "" {
-				m.message = ""
-			} else if p.cursor < len(p.entries) {
-				m.message = "not a directory: " + p.entries[p.cursor].name
-			}
-			return m, nil
+			return m.activateSelected(false)
 
 		case "backspace", "h":
 			p := m.panels[m.active]
@@ -435,6 +397,66 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.openMenu(0)
 			return m, nil
 		}
+	}
+	return m, nil
+}
+
+// activateSelected enters the focused directory, archive, SMB host, or
+// SMB share on the active panel. When openFileInViewer is true (used by
+// mouse double-click), regular non-archive files open in the viewer.
+func (m *model) activateSelected(openFileInViewer bool) (tea.Model, tea.Cmd) {
+	p := m.panels[m.active]
+	if p.netBrowse {
+		if p.cursor < 0 || p.cursor >= len(p.entries) {
+			return m, nil
+		}
+		e := p.entries[p.cursor]
+		if e.isParent {
+			m.exitNetworkToLocal(p)
+			m.message = ""
+			return m, nil
+		}
+		if e.netHost != nil {
+			h := *e.netHost
+			return m, m.startSMBConnect(smbDialRequest{
+				Alias:      h.preferredAlias(),
+				Host:       h.IP,
+				Candidates: []string{h.IP, h.LocalName, h.DNSName},
+				FromNet:    true,
+			})
+		}
+		return m, nil
+	}
+	if p.isSMBShares() {
+		if p.cursor < 0 || p.cursor >= len(p.entries) {
+			return m, nil
+		}
+		e := p.entries[p.cursor]
+		if e.isParent {
+			m.returnFromSMBShares(p)
+			return m, nil
+		}
+		return m, m.startSMBMountShare(e.name)
+	}
+	wasDir := p.cursor >= 0 && p.cursor < len(p.entries) && p.entries[p.cursor].isDir
+	if np, err := p.chdir(m.listHeight()); err != nil {
+		m.message = err.Error()
+		if wasDir || p.isSMB() {
+			title := "Directory Error"
+			if p.isSMB() {
+				title = "SMB Error"
+			} else if p.remote != nil {
+				title = "SFTP Error"
+			}
+			m.openErrorPopup(title, err.Error())
+		}
+	} else if np != "" {
+		m.message = ""
+	} else if p.cursor < len(p.entries) {
+		if openFileInViewer {
+			return m.openViewer(false)
+		}
+		m.message = "not a directory: " + p.entries[p.cursor].name
 	}
 	return m, nil
 }

@@ -58,7 +58,11 @@ func main() {
 		ConfigDir:     *configDir,
 		ThemeOverride: *themeName,
 	}
-	p := tea.NewProgram(ui.NewModelWithOptions(leftDir, rightDir, opts), tea.WithAltScreen())
+	p := tea.NewProgram(
+		ui.NewModelWithOptions(leftDir, rightDir, opts),
+		tea.WithAltScreen(),
+		tea.WithMouseCellMotion(),
+	)
 	if _, err := p.Run(); err != nil {
 		fmt.Fprintln(os.Stderr, "lnn:", err)
 		os.Exit(1)

@@ -718,6 +718,38 @@ func (m *model) buildMenuDropdownBox(items []menuEntry, activeIdx, offset, maxVi
 	return box, innerW + 2
 }
 
+// menuDropdownBox renders the active top-level dropdown and returns its
+// box rows together with its exact screen placement (top, left, outerW).
+func (m *model) menuDropdownBox(barIdx, activeIdx, w int) (box []string, top, left, outerW int) {
+	group := menuGroups[barIdx]
+	box, outerW = m.buildMenuDropdownBox(group.items, activeIdx, 0, 0, w)
+	left = menuBarOffsets()[barIdx]
+	if left+outerW > w {
+		left = max(0, w-outerW)
+	}
+	return box, 1, left, outerW
+}
+
+// subMenuDropdownBox renders the open cascading submenu and returns its
+// box rows, screen placement (top, left, outerW), and max visible rows.
+func (m *model) subMenuDropdownBox(ms *menuState, parentLeft, parentOuterW, w int) (box []string, top, left, outerW, maxVis int) {
+	m.ensureSubVisible(ms)
+	top = 1 + ms.itemIdx
+	maxVis = m.subMenuMaxVisible(ms)
+	box, outerW = m.buildMenuDropdownBox(ms.subItems, ms.subIdx, ms.subOffset, maxVis, w)
+	left = parentLeft + parentOuterW
+	if left+outerW > w {
+		// Try opening to the left of the parent menu if room allows,
+		// otherwise clamp neatly to the right edge.
+		if parentLeft-outerW >= 0 {
+			left = parentLeft - outerW
+		} else {
+			left = max(0, w-outerW)
+		}
+	}
+	return box, top, left, outerW, maxVis
+}
+
 // compositeMenu draws the open pull-down dropdown directly below its
 // menu bar header (row 1) and any expanded cascading submenu beside it,
 // each with a classic Turbo Vision drop shadow.
@@ -726,30 +758,11 @@ func (m *model) compositeMenu(screenRows []string, w int) {
 	if ms == nil || ms.barIdx < 0 || ms.barIdx >= len(menuGroups) {
 		return
 	}
-	group := menuGroups[ms.barIdx]
-	box, outerW := m.buildMenuDropdownBox(group.items, ms.itemIdx, 0, 0, w)
-
-	left := menuBarOffsets()[ms.barIdx]
-	if left+outerW > w {
-		left = max(0, w-outerW)
-	}
-	m.compositeBoxAt(screenRows, box, 1, left, outerW, w)
+	box, top, left, outerW := m.menuDropdownBox(ms.barIdx, ms.itemIdx, w)
+	m.compositeBoxAt(screenRows, box, top, left, outerW, w)
 
 	if ms.subOpen && len(ms.subItems) > 0 {
-		m.ensureSubVisible(ms)
-		subTop := 1 + ms.itemIdx
-		maxVis := m.subMenuMaxVisible(ms)
-		subBox, subOuterW := m.buildMenuDropdownBox(ms.subItems, ms.subIdx, ms.subOffset, maxVis, w)
-		subLeft := left + outerW
-		if subLeft+subOuterW > w {
-			// Try opening to the left of the parent menu if room allows,
-			// otherwise clamp neatly to the right edge.
-			if left-subOuterW >= 0 {
-				subLeft = left - subOuterW
-			} else {
-				subLeft = max(0, w-subOuterW)
-			}
-		}
+		subBox, subTop, subLeft, subOuterW, _ := m.subMenuDropdownBox(ms, left, outerW, w)
 		m.compositeBoxAt(screenRows, subBox, subTop, subLeft, subOuterW, w)
 	}
 }

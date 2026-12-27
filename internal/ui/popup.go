@@ -648,6 +648,7 @@ func (m *model) openHelpPopup() {
 			"F5 / F6        Copy / Move or Rename (with overwrite options)",
 			"F7 / F8        Make dir / Delete",
 			"F10, q, Esc    Quit (Esc cancels running op)",
+			"Mouse          Click/DblClick, Wheel, Header sort, Menu/F-bar",
 		},
 		buttons: []string{"OK"},
 		sel:     0,
@@ -806,11 +807,17 @@ func (m *model) buildPopupBox(maxScreenW int) ([]string, int) {
 }
 
 func (m *model) buildDialogPopup(p *popup, maxScreenW int) ([]string, int) {
+	box, outerW, _ := m.buildDialogPopupLayout(p, maxScreenW)
+	return box, outerW
+}
+
+func (m *model) buildDialogPopupLayout(p *popup, maxScreenW int) ([]string, int, dialogHitLayout) {
 	t := m.theme
 	base := t.DialogBase
 	if p.danger {
 		base = t.DangerBase
 	}
+	hit := newDialogHitLayout()
 
 	maxInner := maxScreenW - 6 // leave room for borders + drop shadow
 	if maxInner < 16 {
@@ -895,7 +902,9 @@ func (m *model) buildDialogPopup(p *popup, maxScreenW int) ([]string, int) {
 			text = string(p.buf) + "_"
 		}
 		field := t.DialogInput + fitLeft(text, fieldW) + base
-		lines = append(lines, "", centerVis(field, innerW))
+		lines = append(lines, "")
+		hit.inputRow = 1 + len(lines)
+		lines = append(lines, centerVis(field, innerW))
 		if p.kind == popPassword && p.canSave {
 			cbBox := "[ ]"
 			if p.saveChecked {
@@ -910,7 +919,9 @@ func (m *model) buildDialogPopup(p *popup, maxScreenW int) ([]string, int) {
 			if p.focusSave {
 				cbRendered = t.DialogBtnSel + fit(cbText, min(runewidth.StringWidth(cbText), cbRoom)) + base
 			}
-			lines = append(lines, "", "  "+cbRendered)
+			lines = append(lines, "")
+			hit.saveRow = 1 + len(lines)
+			lines = append(lines, "  "+cbRendered)
 			lines = append(lines, "", centerVis("Tab: Save   Enter: OK   Esc: Cancel", innerW))
 		} else {
 			lines = append(lines, "", centerVis("Enter: OK   Esc: Cancel", innerW))
@@ -926,12 +937,15 @@ func (m *model) buildDialogPopup(p *popup, maxScreenW int) ([]string, int) {
 			text += "_"
 		}
 		field := t.DialogInput + fitLeft(text, fieldW) + base
+		hit.inputRow = 1 + len(lines)
 		lines = append(lines, centerVis(field, innerW))
 		lines = append(lines, "")
 		lines = append(lines, "  "+fit("File exists:", max(1, innerW-4))+"  ")
 
+		hit.radioStartRow = 1 + len(lines)
 		// Classic 2-column DN radio cluster when wide enough; stacked fallback on narrow screens.
 		if innerW >= 42 {
+			hit.radioTwoCol = true
 			const leftColW = 21
 			const rightColW = 19
 			for row := 0; row < 3; row++ {
@@ -963,6 +977,7 @@ func (m *model) buildDialogPopup(p *popup, maxScreenW int) ([]string, int) {
 
 		lines = append(lines, "")
 		for _, br := range btnRows {
+			hit.btnRows = append(hit.btnRows, 1+len(lines))
 			lines = append(lines, centerVis(br, innerW))
 		}
 		lines = append(lines, centerVis("Tab: Focus   Alt+Key: Mode   Esc: Cancel", innerW))
@@ -970,16 +985,26 @@ func (m *model) buildDialogPopup(p *popup, maxScreenW int) ([]string, int) {
 	case popButtons, popInfo:
 		lines = append(lines, "")
 		for _, br := range btnRows {
+			hit.btnRows = append(hit.btnRows, 1+len(lines))
 			lines = append(lines, centerVis(br, innerW))
 		}
 	}
 	lines = append(lines, "") // bottom breathing room
 
 	box := m.renderDialogBox(p.title, lines, innerW, p.danger)
-	return box, innerW + 2
+	hit.innerW = innerW
+	hit.outerW = innerW + 2
+	hit.outerH = len(box)
+	return box, innerW + 2, hit
 }
 
 func (m *model) buildProgressBox(maxScreenW int) ([]string, int) {
+	box, outerW, _ := m.buildProgressBoxLayout(maxScreenW)
+	return box, outerW
+}
+
+func (m *model) buildProgressBoxLayout(maxScreenW int) ([]string, int, dialogHitLayout) {
+	hit := newDialogHitLayout()
 	innerW := 46
 	if maxW := maxScreenW - 6; innerW > maxW {
 		innerW = max(16, maxW)
@@ -1003,8 +1028,14 @@ func (m *model) buildProgressBox(maxScreenW int) ([]string, int) {
 	} else {
 		lines = append(lines, centerVis("Working…", innerW))
 	}
-	lines = append(lines, "", centerVis("Esc: Cancel", innerW), "")
-	return m.renderDialogBox(title, lines, innerW, false), innerW + 2
+	lines = append(lines, "")
+	hit.cancelRow = 1 + len(lines)
+	lines = append(lines, centerVis("Esc: Cancel", innerW), "")
+	box := m.renderDialogBox(title, lines, innerW, false)
+	hit.innerW = innerW
+	hit.outerW = innerW + 2
+	hit.outerH = len(box)
+	return box, innerW + 2, hit
 }
 
 // compositeOverlay draws the active popup or progress box centered
