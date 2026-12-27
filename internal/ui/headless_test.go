@@ -33,12 +33,29 @@ func TestHeadlessDrive(t *testing.T) {
 	m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
 
 	view := stripSGR(m.View())
-	if !strings.Contains(view, "alphadir/") {
+	if !strings.Contains(view, "alphadir") {
 		t.Errorf("view missing dir entry:\n%q", view)
+	}
+	if strings.Contains(view, "alphadir/") {
+		t.Errorf("dir entry should not render trailing slash:\n%q", view)
 	}
 	if !strings.Contains(view, "betaz.txt") {
 		t.Errorf("view missing file entry:\n%q", view)
 	}
+	// Verify detailed+ext and brief views plus panel footer also omit trailing "/".
+	m.Update(keyRune('j')) // focus alphadir so footer renders it too
+	for _, mode := range []int{viewDetailed, viewDetailedExt, viewBrief} {
+		m.panels[0].viewMode = mode
+		v := stripSGR(m.View())
+		if !strings.Contains(v, "alphadir") {
+			t.Errorf("view mode %d missing dir entry:\n%s", mode, v)
+		}
+		if strings.Contains(v, "alphadir/") {
+			t.Errorf("view mode %d should not render trailing slash on dir:\n%s", mode, v)
+		}
+	}
+	m.panels[0].viewMode = viewDetailed
+	m.Update(keyRune('k')) // restore cursor to ".."
 	if !strings.Contains(view, "Quit") {
 		t.Errorf("view missing F-key bar:\n%q", view)
 	}
