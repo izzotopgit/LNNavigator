@@ -32,6 +32,15 @@ type archiveOpenDoneMsg struct {
 	archive  *archiveFS
 	err      error
 }
+type archivePasswordReply struct {
+	Password string
+	OK       bool
+}
+type archivePasswordMsg struct {
+	title  string
+	prompt string
+	reply  chan archivePasswordReply
+}
 
 // model is the top-level Bubble Tea model: two panels, theme, modal
 // popups, full-screen viewer/editor, and background file operations.
@@ -99,12 +108,13 @@ type model struct {
 	opStart          time.Time
 	opCh             chan tea.Msg
 	opCancel         context.CancelFunc
-	conflictReply    chan conflictAction   // non-nil while worker is paused on File Exists dialog
-	hostKeyReply     chan bool             // non-nil while SSH dial is paused on Unknown Host Key dialog
-	passwordReply    chan sshPasswordReply // non-nil while SSH dial is paused on Password dialog
-	smbCredsReply    chan smbCredsReply    // non-nil while SMB dial is paused on SMB Credentials dialog
-	ftpCredsReply    chan ftpCredsReply    // non-nil while FTP dial is paused on FTP Credentials dialog
-	s3CredsReply     chan s3CredsReply     // non-nil while S3 dial is paused on S3 Credentials dialog
+	conflictReply    chan conflictAction       // non-nil while worker is paused on File Exists dialog
+	hostKeyReply     chan bool                 // non-nil while SSH dial is paused on Unknown Host Key dialog
+	passwordReply    chan sshPasswordReply     // non-nil while SSH dial is paused on Password dialog
+	smbCredsReply    chan smbCredsReply        // non-nil while SMB dial is paused on SMB Credentials dialog
+	ftpCredsReply    chan ftpCredsReply        // non-nil while FTP dial is paused on FTP Credentials dialog
+	s3CredsReply     chan s3CredsReply         // non-nil while S3 dial is paused on S3 Credentials dialog
+	archPassReply    chan archivePasswordReply // non-nil while archive open/extract is paused on Archive Password dialog
 
 	// modal popup state (DN-style floating dialogs); nil = none open.
 	pop       *popup
@@ -267,6 +277,14 @@ func (m *model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case archiveOpenDoneMsg:
 		return m.finishArchiveOpen(msg)
+
+	case archivePasswordMsg:
+		if m.busy {
+			m.archPassReply = msg.reply
+			m.openArchivePasswordPopup(msg.title, msg.prompt, "archivepass")
+			return m, nil
+		}
+		return m, nil
 
 	case sshHostKeyMsg:
 		if m.busy {
@@ -1095,8 +1113,8 @@ func (m *model) commitCopyMoveDialog(p *popup, pend pendingOp) (tea.Model, tea.C
 			if pend.clearTags {
 				m.opClearTagsPanel = m.active
 			}
-			return m, m.startOp("extracting", pend.name, func(ctx context.Context, prog progressFunc, ask conflictResolver) (opStats, error) {
-				return extractManyArchiveToFS(ctx, pend.archive, pend.archInners, dstFS, dstDir, copyOpts{mode: mode, onProgress: prog, onConflict: ask})
+			return m, m.startArchiveExtractOp(pend.name, func(ctx context.Context, prog progressFunc, ask conflictResolver, askPass archivePasswordPrompter) (opStats, error) {
+				return extractManyArchiveToFS(ctx, pend.archive, pend.archInners, dstFS, dstDir, copyOpts{mode: mode, onProgress: prog, onConflict: ask, onPassword: askPass})
 			})
 		}
 		sameFS := srcFS.ID() == dstFS.ID()
@@ -1140,8 +1158,8 @@ func (m *model) commitCopyMoveDialog(p *popup, pend pendingOp) (tea.Model, tea.C
 		if pend.clearTags {
 			m.opClearTagsPanel = m.active
 		}
-		return m, m.startOp("extracting", pend.name, func(ctx context.Context, prog progressFunc, ask conflictResolver) (opStats, error) {
-			return extractArchiveToFS(ctx, pend.archive, pend.archInner, dstFS, dst, copyOpts{mode: mode, onProgress: prog, onConflict: ask})
+		return m, m.startArchiveExtractOp(pend.name, func(ctx context.Context, prog progressFunc, ask conflictResolver, askPass archivePasswordPrompter) (opStats, error) {
+			return extractArchiveToFS(ctx, pend.archive, pend.archInner, dstFS, dst, copyOpts{mode: mode, onProgress: prog, onConflict: ask, onPassword: askPass})
 		})
 	}
 
@@ -1392,6 +1410,108 @@ func (m *model) startOp(label, subj string, fn opFunc) tea.Cmd {
 	return m.waitOp()
 }
 
+// archivePasswordChannelPrompter bridges background archive password
+// requests onto the Bubble Tea op channel, blocking until the user
+// submits a password or cancels via Esc.
+func archivePasswordChannelPrompter(ch chan tea.Msg) archivePasswordPrompter {
+	return func(ctx context.Context, archiveName string, wrongPass bool) (string, error) {
+		prompt := fmt.Sprintf("Password for %s:", archiveName)
+		if wrongPass {
+			prompt = fmt.Sprintf("Incorrect password for %s:", archiveName)
+		}
+		reply := make(chan archivePasswordReply, 1)
+		select {
+		case ch <- archivePasswordMsg{title: "Archive Password", prompt: prompt, reply: reply}:
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+		select {
+		case ans := <-reply:
+			if !ans.OK {
+				return "", context.Canceled
+			}
+			return ans.Password, nil
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+	}
+}
+
+// replyArchivePassword delivers the user's password (or cancel) to a
+// paused background archive open or extraction goroutine.
+func (m *model) replyArchivePassword(pw string, ok bool) (tea.Model, tea.Cmd) {
+	reply := m.archPassReply
+	m.archPassReply = nil
+	if !ok {
+		m.cancelOp()
+	}
+	if reply != nil {
+		select {
+		case reply <- archivePasswordReply{Password: pw, OK: ok}:
+		default:
+		}
+	}
+	if m.busy && m.opCh != nil {
+		return m, m.waitOp()
+	}
+	return m, nil
+}
+
+// startArchiveExtractOp runs an archive extraction in the background
+// with progress, overwrite conflict prompts, and interactive archive
+// password prompts.
+func (m *model) startArchiveExtractOp(subj string, fn func(ctx context.Context, prog progressFunc, ask conflictResolver, askPass archivePasswordPrompter) (opStats, error)) tea.Cmd {
+	if m.busy {
+		return nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	ch := make(chan tea.Msg, 8)
+	m.busy = true
+	m.opLabel = "extracting"
+	m.opSubj = subj
+	m.resetOpProgress()
+	m.opStart = m.nowTime()
+	m.opCh = ch
+	m.opCancel = cancel
+	m.conflictReply = nil
+	m.archPassReply = nil
+
+	go func() {
+		prog := func(p opProgress) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			select {
+			case ch <- opProgressMsg{progress: p}:
+				return ctx.Err()
+			case <-ctx.Done():
+				return ctx.Err()
+			default:
+				return ctx.Err()
+			}
+		}
+		ask := func(ctx context.Context, info conflictInfo) (conflictAction, error) {
+			reply := make(chan conflictAction, 1)
+			select {
+			case ch <- opConflictMsg{info: info, reply: reply}:
+			case <-ctx.Done():
+				return actCancel, ctx.Err()
+			}
+			select {
+			case act := <-reply:
+				return act, nil
+			case <-ctx.Done():
+				return actCancel, ctx.Err()
+			}
+		}
+		askPass := archivePasswordChannelPrompter(ch)
+		stats, err := fn(ctx, prog, ask, askPass)
+		ch <- opDoneMsg{stats: stats, err: err}
+		close(ch)
+	}()
+	return m.waitOp()
+}
+
 // archiveNeedsConfirm reports whether opening name (size bytes) should
 // ask for user confirmation first to prevent accidental Enter stalls.
 func (m *model) archiveNeedsConfirm(name string, size int64, isRemote bool) bool {
@@ -1405,8 +1525,9 @@ func (m *model) archiveNeedsConfirm(name string, size int64, isRemote bool) bool
 		}
 		return size >= int64(mb)<<20
 	}
-	// Local .zip files only read the central directory at EOF.
-	if detectArchiveKind(name) == archZip {
+	// Local .zip, .7z, and .rar read file headers without decompressing payloads.
+	switch detectArchiveKind(name) {
+	case archZip, arch7z, archRar:
 		return false
 	}
 	mb := m.effectiveLocalTarPromptMB()
@@ -1426,6 +1547,12 @@ func (m *model) requestOpenArchive(panelIdx int, e entry) (tea.Model, tea.Cmd) {
 	p := m.panels[panelIdx]
 	fsys := p.fs()
 	isRemote := p.isRemote()
+	if isRemote && isMultiVolumeArchiveName(e.name) {
+		msg := "multi-volume remote archives require copying all parts locally with F5"
+		m.message = "archive: " + msg
+		m.openErrorPopup("Archive Error", msg)
+		return m, nil
+	}
 	archPath := fsys.Join(p.path, e.name)
 	displayRoot := displayFSPath(fsys, archPath)
 
@@ -1479,6 +1606,7 @@ func (m *model) startOpenArchive(panelIdx int, fsys fileSystem, archPath, displa
 	m.opCh = ch
 	m.opCancel = cancel
 	m.conflictReply = nil
+	m.archPassReply = nil
 
 	go func() {
 		prog := func(pr opProgress) error {
@@ -1494,14 +1622,15 @@ func (m *model) startOpenArchive(panelIdx int, fsys fileSystem, archPath, displa
 				return ctx.Err()
 			}
 		}
+		askPass := archivePasswordChannelPrompter(ch)
 		var (
 			afs *archiveFS
 			err error
 		)
 		if isRemote {
-			afs, err = openRemoteArchive(ctx, fsys, archPath, displayRoot, size, prog)
+			afs, err = openRemoteArchiveInteractive(ctx, fsys, archPath, displayRoot, size, prog, askPass)
 		} else {
-			afs, err = openArchiveContext(ctx, archPath, prog)
+			afs, err = openArchiveInteractive(ctx, archPath, prog, askPass)
 		}
 		ch <- archiveOpenDoneMsg{
 			panelIdx: panelIdx,
@@ -1523,6 +1652,7 @@ func (m *model) finishArchiveOpen(msg archiveOpenDoneMsg) (tea.Model, tea.Cmd) {
 	m.opCh = nil
 	m.opCancel = nil
 	m.conflictReply = nil
+	m.archPassReply = nil
 	m.opLabel, m.opSubj, m.opSelectAfter = "", "", ""
 	m.opClearTagsPanel = -1
 	m.resetOpProgress()
@@ -1571,6 +1701,7 @@ func (m *model) finishOp(stats opStats, err error) (tea.Model, tea.Cmd) {
 	m.opCh = nil
 	m.opCancel = nil
 	m.conflictReply = nil
+	m.archPassReply = nil
 	m.opLabel, m.opSubj, m.opSelectAfter = "", "", ""
 	m.opClearTagsPanel = -1
 	m.resetOpProgress()

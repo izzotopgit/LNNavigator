@@ -3,6 +3,7 @@ package ui
 import (
 	"fmt"
 	"math"
+	"os"
 	"strings"
 	"time"
 	"unicode"
@@ -106,24 +107,29 @@ type popup struct {
 
 // pendingOp describes the file or connection operation a popup confirms.
 type pendingOp struct {
-	kind        string     // "copy" | "move" | "extract" | "delete" | "mkdir" | "maskselect" | "conflict" | "openarchive" | "quickconnect" | "sshhostkey" | "sshpassword"
-	srcFS       fileSystem // source filesystem (copy/move/delete/openarchive)
-	dstFS       fileSystem // destination filesystem (copy/move/extract)
-	src         string     // single source path (copy/move/delete/openarchive)
-	srcs        []string   // batch source paths (copy/move/delete)
-	srcDir      string     // base directory for resolving relative destinations
-	dstDir      string     // opposite panel dir (for cross-FS relative destinations)
-	name        string     // entry name or batch summary, for messages
-	archive     *archiveFS // source archive for "extract"
-	archInner   string     // normalized inner path inside archive for single "extract"
-	archInners  []string   // normalized inner paths inside archive for batch "extract"
-	panelIdx    int        // target panel index for "openarchive"
-	archDisplay string     // visible archive path for "openarchive"
-	archSize    int64      // archive size in bytes for "openarchive"
-	archRemote  bool       // true when "openarchive" downloads from a remote FS
-	batch       bool       // true when operating on multiple tagged items
-	clearTags   bool       // clear active panel tags on successful copy/extract
-	selectMode  bool       // maskselect: true = select (+), false = unselect (-)
+	kind          string      // "copy" | "move" | "extract" | "delete" | "mkdir" | "maskselect" | "conflict" | "openarchive" | "archivepass" | "archiveviewpass" | ...
+	srcFS         fileSystem  // source filesystem (copy/move/delete/openarchive)
+	dstFS         fileSystem  // destination filesystem (copy/move/extract)
+	src           string      // single source path (copy/move/delete/openarchive)
+	srcs          []string    // batch source paths (copy/move/delete)
+	srcDir        string      // base directory for resolving relative destinations
+	dstDir        string      // opposite panel dir (for cross-FS relative destinations)
+	name          string      // entry name or batch summary, for messages
+	archive       *archiveFS  // source archive for "extract" / "archiveviewpass"
+	archInner     string      // normalized inner path inside archive for single "extract" / "archiveviewpass"
+	archInners    []string    // normalized inner paths inside archive for batch "extract"
+	panelIdx      int         // target panel index for "openarchive"
+	archDisplay   string      // visible archive path for "openarchive"
+	archSize      int64       // archive/entry size in bytes for "openarchive" / "archiveviewpass"
+	archMode      os.FileMode // entry mode for "archiveviewpass"
+	archJumpLine  int         // 1-based line jump for "archiveviewpass"
+	archFindQuery string      // search query to seed viewer after "archiveviewpass"
+	archFindCase  bool        // case sensitivity for archFindQuery
+	archRemote    bool        // true when "openarchive" downloads from a remote FS
+	savedPop      *popup      // underlying popup (e.g. Find Results) to restore after "archiveviewpass"
+	batch         bool        // true when operating on multiple tagged items
+	clearTags     bool        // clear active panel tags on successful copy/extract
+	selectMode    bool        // maskselect: true = select (+), false = unselect (-)
 }
 
 // buttonHotkey returns the lowercase hotkey rune for button i.
@@ -423,6 +429,20 @@ func (m *model) cancelPopup() (tea.Model, tea.Cmd) {
 		m.pop = nil
 		m.pending = pendingOp{}
 		return m.replyS3Creds(s3CredsReply{OK: false})
+	case "archivepass":
+		m.pop = nil
+		m.pending = pendingOp{}
+		return m.replyArchivePassword("", false)
+	case "archiveviewpass":
+		saved := m.pending.savedPop
+		m.pop = saved
+		if saved != nil && saved.find != nil {
+			m.pending = pendingOp{kind: "find"}
+		} else {
+			m.pending = pendingOp{}
+		}
+		m.message = "cancelled"
+		return m, nil
 	}
 	m.closePopup()
 	return m, nil
@@ -475,6 +495,10 @@ func (m *model) commitPopup() (tea.Model, tea.Cmd) {
 		}
 		m.message = ""
 		return m, nil
+	case "archivepass":
+		return m.replyArchivePassword(string(p.buf), true)
+	case "archiveviewpass":
+		return m.commitArchiveViewPassword(string(p.buf), pend)
 	}
 	return m, nil
 }
@@ -619,6 +643,23 @@ func formatConflictLine(label, sizeStr string, mod time.Time, tag string) string
 		line += "  " + tag
 	}
 	return line
+}
+
+// openArchivePasswordPopup opens a masked password dialog for encrypted
+// archives (.zip, .7z, .rar). Archive passwords are held only in memory
+// for the open archive session and never persisted.
+func (m *model) openArchivePasswordPopup(title, prompt, pendingKind string) {
+	var body []string
+	if prompt != "" {
+		body = []string{prompt}
+	}
+	m.pop = &popup{
+		kind:    popPassword,
+		title:   title,
+		body:    body,
+		canSave: false,
+	}
+	m.pending = pendingOp{kind: pendingKind}
 }
 
 // openArchiveConfirmPopup raises a safe-default ([ Cancel ]) Turbo Vision

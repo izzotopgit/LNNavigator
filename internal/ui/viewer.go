@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -107,6 +108,10 @@ func (m *model) openViewer(rw bool) (tea.Model, tea.Cmd) {
 		}
 		innerPath := joinInner(p.archDir, e.name)
 		if err := m.openViewerArchiveEntry(p.archive, innerPath, e.size, e.mode, 0); err != nil {
+			if isArchivePasswordError(err) {
+				m.promptArchiveViewPassword(p.archive, innerPath, e.size, e.mode, 0, nil, "", false, errors.Is(err, errArchiveWrongPassword))
+				return m, nil
+			}
 			m.message = "view: " + err.Error()
 			return m, nil
 		}
@@ -154,6 +159,83 @@ func (m *model) openViewerArchiveEntry(afs *archiveFS, innerPath string, size in
 		m.moveViewer(jumpLine - 1)
 	}
 	return nil
+}
+
+// promptArchiveViewPassword asks for a password before opening an
+// encrypted archive member in the F3 viewer, preserving any underlying
+// Find Results popup so it remains intact underneath.
+func (m *model) promptArchiveViewPassword(
+	afs *archiveFS,
+	innerPath string,
+	size int64,
+	mode os.FileMode,
+	jumpLine int,
+	savedPop *popup,
+	findQuery string,
+	findCase bool,
+	wrongPass bool,
+) {
+	prompt := fmt.Sprintf("Password for %s:", afs.baseName())
+	if wrongPass {
+		prompt = fmt.Sprintf("Incorrect password for %s:", afs.baseName())
+	}
+	m.openArchivePasswordPopup("Archive Password", prompt, "archiveviewpass")
+	m.pending = pendingOp{
+		kind:          "archiveviewpass",
+		archive:       afs,
+		archInner:     innerPath,
+		archSize:      size,
+		archMode:      mode,
+		archJumpLine:  jumpLine,
+		archFindQuery: findQuery,
+		archFindCase:  findCase,
+		savedPop:      savedPop,
+		name:          afs.baseName(),
+	}
+}
+
+func (m *model) commitArchiveViewPassword(pw string, pend pendingOp) (tea.Model, tea.Cmd) {
+	restoreSaved := func() {
+		if pend.savedPop != nil {
+			m.pop = pend.savedPop
+			if pend.savedPop.find != nil {
+				m.pending = pendingOp{kind: "find"}
+			}
+		}
+	}
+	if pend.archive == nil {
+		restoreSaved()
+		return m, nil
+	}
+	pend.archive.setPassword(pw)
+	err := m.openViewerArchiveEntry(pend.archive, pend.archInner, pend.archSize, pend.archMode, pend.archJumpLine)
+	if err != nil {
+		if isArchivePasswordError(err) {
+			m.promptArchiveViewPassword(
+				pend.archive,
+				pend.archInner,
+				pend.archSize,
+				pend.archMode,
+				pend.archJumpLine,
+				pend.savedPop,
+				pend.archFindQuery,
+				pend.archFindCase,
+				true,
+			)
+			return m, nil
+		}
+		restoreSaved()
+		m.message = "view: " + err.Error()
+		return m, nil
+	}
+	restoreSaved()
+	if pend.archJumpLine > 0 && pend.archFindQuery != "" {
+		m.viewerSeedFindMatch(pend.archFindQuery, pend.archFindCase, pend.archJumpLine)
+	}
+	if pend.savedPop != nil && pend.savedPop.find != nil {
+		pend.savedPop.find.statusMsg = ""
+	}
+	return m, nil
 }
 
 // openViewerFSFile loads up to maxViewBytes of filePath from fsys into

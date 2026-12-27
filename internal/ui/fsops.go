@@ -87,6 +87,7 @@ type copyOpts struct {
 	rep        reporter
 	onProgress progressFunc
 	onConflict conflictResolver
+	onPassword archivePasswordPrompter
 }
 
 // reporter receives byte progress updates from a file operation:
@@ -312,6 +313,7 @@ type copier struct {
 	rep        reporter
 	onProgress progressFunc
 	onConflict conflictResolver
+	onPassword archivePasswordPrompter
 	done       int64
 	total      int64
 	curSrc     string

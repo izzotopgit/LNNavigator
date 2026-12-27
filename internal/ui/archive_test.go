@@ -3,10 +3,18 @@ package ui
 import (
 	"archive/tar"
 	"archive/zip"
+	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"os"
 	"path/filepath"
@@ -17,6 +25,7 @@ import (
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
+	yzip "github.com/yeka/zip"
 )
 
 type testArchiveFile struct {
@@ -821,4 +830,523 @@ func TestRemoteArchiveEscCancelUnblocksImmediately(t *testing.T) {
 	if !sfs2.closed.Load() {
 		t.Error("expected UI Esc cancel to close remote reader")
 	}
+}
+
+// writeEncryptedTestZip writes a .zip archive encrypted with either
+// yzip.AES256Encryption or yzip.StandardEncryption (ZipCrypto).
+func writeEncryptedTestZip(t *testing.T, zipPath, password string, method yzip.EncryptionMethod, files []testArchiveFile) {
+	t.Helper()
+	f, err := os.Create(zipPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	zw := yzip.NewWriter(f)
+	for _, item := range files {
+		w, err := zw.Encrypt(item.name, password, method)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write([]byte(item.body)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Self-contained .7z fixtures containing hello.txt ("hello 7z\n") and
+// sub/secret.txt ("deep secret\n"), password "secret7z" for encrypted variants.
+const (
+	testPlain7zB64    = "N3q8ryccAASA/mdthgAAAAAAAAAhAAAAAAAAAB5RgdEBABRoZWxsbyA3egpkZWVwIHNlY3JldAoAAACBMweuD8+SbmAP6+qcvzY9/nHKUfIBtqg9yPLP+44a0fBboAG2kHY+b8kdr0c4p5oWviccsJIcYv8P0w//1aPe73VHWAB/oxAhUSPPN/6/lK7/GV4DelwH+unfRITuGZzPdRh97RezAAAAABcGGQEJbQAHCwEAASMDAQEFXQAQAAAMgIYKAeOYDAUAAA=="
+	testEncFiles7zB64 = "N3q8ryccAAR8+vLsqQAAAAAAAAAiAAAAAAAAAFsB1Np9outNJFcQDPt2E2E8kbKGaZwuWJ5R1Jf/EcDlMo0plwAAgTMHrg/QDrA8nzkQnJ+m1TPasi6xAeYgxBooSCWy8u5j4WbZA6lncUfduvtUjlgaQn3UqaUSaHQZCmtSPkZLdArI3zbn5+jdx7nDp5T4Pxn75jJcPVrYbhOsEIls7e/97URUDh5j0oQ7kLGLqErbAvz+Si1DUzCzUqNsC+WpkRbFVBpAAAAAFwYgAQmAiQAHCwEAASMDAQEFXQAQAAAMgKYKASs9ERkAAA=="
+	testEncHdr7zB64   = "N3q8ryccAASvnBsQsAAAAAAAAAA+AAAAAAAAAJonxfvYD0Zr6UawtOrBRUrIU/0DieE81vfP3SC6okHpxdGS3JIX0mEhoBPrzpZptSnZ0spoTCBcPBYw8cmHDDai4s//hbWvsDy9PBBrN35fu8/5WSCHXwFeXgGk+MFV7MGWnAulEUXenLXfOT0FOMi3moEln0qCLyEW9kg6gkU4eXTRdjhxLKJXZmBj3O9PAkyvVxmuG+FQR20rRhQdyMrhNluObhoq81O6QYu1ahXq/c+CoBcGIAEJgJAABwsBAAIkBvEHARJTDyeATA+bOnn4+hpQYSi0SrQjAwEBBV0AEAAAAQAMgImApgoB9mwJFQAA"
+)
+
+func writeBase64Fixture(t *testing.T, dst, b64 string) {
+	t.Helper()
+	raw, err := base64.StdEncoding.DecodeString(b64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dst, raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// RAR5 pure-Go minimal test writer (stored files, optional file or
+// header AES-256-CBC encryption) so RAR tests run offline with zero
+// external rar binaries.
+func rar5CalcKeys(pass, salt []byte, kdfLog2 int) (aesKey, pwCheck []byte) {
+	kdfCount := 1 << uint(kdfLog2)
+	prf := hmac.New(sha256.New, pass)
+	_, _ = prf.Write(salt)
+	_, _ = prf.Write([]byte{0, 0, 0, 1})
+	t := prf.Sum(nil)
+	u := append([]byte(nil), t...)
+	kdfCount--
+	var keys [3][]byte
+	for i, iter := range []int{kdfCount, 16, 16} {
+		for iter > 0 {
+			prf.Reset()
+			_, _ = prf.Write(u)
+			u = prf.Sum(u[:0])
+			for j := range u {
+				t[j] ^= u[j]
+			}
+			iter--
+		}
+		keys[i] = append([]byte(nil), t...)
+	}
+	pw := keys[2]
+	for i, v := range pw[8:] {
+		pw[i&7] ^= v
+	}
+	pw = pw[:8]
+	sum := sha256.Sum256(pw)
+	pw = append(pw, sum[:4]...)
+	return keys[0], pw
+}
+
+func rar5AppendVint(b []byte, v uint64) []byte {
+	var tmp [10]byte
+	n := binary.PutUvarint(tmp[:], v)
+	return append(b, tmp[:n]...)
+}
+
+func rar5WrapBlock(body []byte) []byte {
+	var sizeAndBody []byte
+	sizeAndBody = rar5AppendVint(sizeAndBody, uint64(len(body)))
+	sizeAndBody = append(sizeAndBody, body...)
+	crc := crc32.ChecksumIEEE(sizeAndBody)
+	out := make([]byte, 4+len(sizeAndBody))
+	binary.LittleEndian.PutUint32(out[:4], crc)
+	copy(out[4:], sizeAndBody)
+	return out
+}
+
+func rar5EncryptCBC(key, iv, plain []byte) []byte {
+	pad := (16 - len(plain)%16) % 16
+	padded := make([]byte, len(plain)+pad)
+	copy(padded, plain)
+	blk, err := aes.NewCipher(key)
+	if err != nil {
+		panic(err)
+	}
+	out := make([]byte, len(padded))
+	cipher.NewCBCEncrypter(blk, iv).CryptBlocks(out, padded)
+	return out
+}
+
+func writeTestRar5(t *testing.T, rarPath, password string, encryptHeaders bool, files []testArchiveFile) {
+	t.Helper()
+	var buf bytes.Buffer
+	// RAR5 signature.
+	buf.Write([]byte{'R', 'a', 'r', '!', 0x1a, 0x07, 0x01, 0x00})
+
+	const kdfLog2 = 1 // 2 iterations: fast in unit tests
+	salt := []byte("0123456789abcdef")
+	iv := []byte("fedcba9876543210")
+
+	var hdrKey []byte
+	writeBlock := func(rawBlock []byte) {
+		if hdrKey == nil {
+			buf.Write(rawBlock)
+			return
+		}
+		buf.Write(iv)
+		buf.Write(rar5EncryptCBC(hdrKey, iv, rawBlock))
+	}
+
+	if encryptHeaders && password != "" {
+		key, pwCheck := rar5CalcKeys([]byte(password), salt, kdfLog2)
+		var eb []byte
+		eb = rar5AppendVint(eb, 4) // block5Encrypt
+		eb = rar5AppendVint(eb, 0) // block flags
+		eb = rar5AppendVint(eb, 0) // enc version 0
+		eb = rar5AppendVint(eb, 1) // enc5CheckPresent
+		eb = append(eb, byte(kdfLog2))
+		eb = append(eb, salt...)
+		eb = append(eb, pwCheck...)
+		buf.Write(rar5WrapBlock(eb))
+		hdrKey = key
+	}
+
+	// Main archive header (type 1).
+	var mainBlk []byte
+	mainBlk = rar5AppendVint(mainBlk, 1) // block5Arc
+	mainBlk = rar5AppendVint(mainBlk, 0) // block flags
+	mainBlk = rar5AppendVint(mainBlk, 0) // archive flags
+	writeBlock(rar5WrapBlock(mainBlk))
+
+	// File blocks (type 2).
+	for _, item := range files {
+		plain := []byte(item.body)
+		payload := plain
+		var extra []byte
+		if password != "" && !item.isDir {
+			fkey, pwCheck := rar5CalcKeys([]byte(password), salt, kdfLog2)
+			payload = rar5EncryptCBC(fkey, iv, plain)
+			var rec []byte
+			rec = rar5AppendVint(rec, 1) // file5ExtraCrypt
+			rec = rar5AppendVint(rec, 0) // version 0
+			rec = rar5AppendVint(rec, 1) // file5ExtraCryptCheckPresent
+			rec = append(rec, byte(kdfLog2))
+			rec = append(rec, salt...)
+			rec = append(rec, iv...)
+			rec = append(rec, pwCheck...)
+			extra = rar5AppendVint(extra, uint64(len(rec)))
+			extra = append(extra, rec...)
+		}
+
+		var bflags uint64
+		if len(extra) > 0 {
+			bflags |= 0x0001 // block5HasExtra
+		}
+		if !item.isDir && len(payload) > 0 {
+			bflags |= 0x0002 // block5HasData
+		}
+
+		var fb []byte
+		fb = rar5AppendVint(fb, 2) // block5File
+		fb = rar5AppendVint(fb, bflags)
+		if len(extra) > 0 {
+			fb = rar5AppendVint(fb, uint64(len(extra)))
+		}
+		if bflags&0x0002 != 0 {
+			fb = rar5AppendVint(fb, uint64(len(payload)))
+		}
+		var fflags uint64 = 0x0004 // file5HasCRC32
+		if item.isDir {
+			fflags = 0x0001 // file5IsDir
+		}
+		fb = rar5AppendVint(fb, fflags)
+		fb = rar5AppendVint(fb, uint64(len(plain)))
+		mode := item.mode
+		if mode == 0 {
+			mode = 0o644
+		}
+		fb = rar5AppendVint(fb, uint64(mode.Perm()))
+		if fflags&0x0004 != 0 {
+			var crcBuf [4]byte
+			binary.LittleEndian.PutUint32(crcBuf[:], crc32.ChecksumIEEE(plain))
+			fb = append(fb, crcBuf[:]...)
+		}
+		fb = rar5AppendVint(fb, 0) // compression info: store (method 0)
+		fb = rar5AppendVint(fb, 1) // host OS: Unix
+		fb = rar5AppendVint(fb, uint64(len(item.name)))
+		fb = append(fb, item.name...)
+		fb = append(fb, extra...)
+
+		writeBlock(rar5WrapBlock(fb))
+		if bflags&0x0002 != 0 {
+			buf.Write(payload)
+		}
+	}
+
+	// End of archive block (type 5).
+	var endBlk []byte
+	endBlk = rar5AppendVint(endBlk, 5) // block5End
+	endBlk = rar5AppendVint(endBlk, 0) // block flags
+	endBlk = rar5AppendVint(endBlk, 0) // end flags
+	writeBlock(rar5WrapBlock(endBlk))
+
+	if err := os.WriteFile(rarPath, buf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestEncryptedZipAESAndZipCryptoViewAndExtract(t *testing.T) {
+	base := t.TempDir()
+	srcDir := filepath.Join(base, "src")
+	dstDir := filepath.Join(base, "dst")
+	_ = os.MkdirAll(srcDir, 0o755)
+	_ = os.MkdirAll(dstDir, 0o755)
+
+	aesZip := filepath.Join(srcDir, "aes.zip")
+	writeEncryptedTestZip(t, aesZip, "open-sesame", yzip.AES256Encryption, []testArchiveFile{
+		{name: "notes.txt", body: "aes secret content\n"},
+		{name: "second.txt", body: "second secret\n"},
+	})
+	legacyZip := filepath.Join(srcDir, "legacy.zip")
+	writeEncryptedTestZip(t, legacyZip, "zippass", yzip.StandardEncryption, []testArchiveFile{
+		{name: "secret.txt", body: strings.Repeat("zipcrypto payload line\n", 4)},
+	})
+
+	m := NewModelWithDirs(srcDir, dstDir).(*model)
+	m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+
+	// 1. AES-256 ZIP: browsing succeeds immediately without password prompt.
+	selectEntry(t, m, "aes.zip")
+	drive(m, keyType(tea.KeyEnter))
+	if !m.panels[0].inArchive() || m.pop != nil {
+		t.Fatalf("aes.zip should browse without prompt: inArchive=%v pop=%+v msg=%q", m.panels[0].inArchive(), m.pop, m.message)
+	}
+
+	// F3 on notes.txt triggers Archive Password popup.
+	selectEntry(t, m, "notes.txt")
+	drive(m, keyType(tea.KeyF3))
+	if m.pop == nil || m.pop.kind != popPassword || m.pop.title != "Archive Password" {
+		t.Fatalf("expected Archive Password popup on F3, got pop=%+v", m.pop)
+	}
+	// Wrong password re-prompts with "Incorrect password".
+	typeString(m, "wrong")
+	drive(m, keyType(tea.KeyEnter))
+	if m.pop == nil || m.viewer != nil || !strings.Contains(strings.Join(m.pop.body, " "), "Incorrect password") {
+		t.Fatalf("expected Incorrect password re-prompt, pop=%+v viewer=%v", m.pop, m.viewer)
+	}
+	// Esc cancels cleanly.
+	drive(m, keyType(tea.KeyEsc))
+	if m.pop != nil || m.viewer != nil {
+		t.Fatalf("Esc should dismiss password prompt")
+	}
+	// F3 again -> right password opens viewer and caches password for F5.
+	drive(m, keyType(tea.KeyF3))
+	typeString(m, "open-sesame")
+	drive(m, keyType(tea.KeyEnter))
+	if m.viewer == nil || len(m.viewer.lines) == 0 || m.viewer.lines[0] != "aes secret content" {
+		t.Fatalf("viewer after right password = %+v msg=%q", m.viewer, m.message)
+	}
+	drive(m, keyType(tea.KeyEsc))
+
+	// F5 extract second.txt uses cached session password with zero extra prompt.
+	selectEntry(t, m, "second.txt")
+	drive(m, keyType(tea.KeyF5))
+	drive(m, keyType(tea.KeyEnter))
+	if m.pop != nil || m.busy {
+		t.Fatalf("expected cached password extract without extra prompt, pop=%+v busy=%v", m.pop, m.busy)
+	}
+	if data, err := os.ReadFile(filepath.Join(dstDir, "second.txt")); err != nil || string(data) != "second secret\n" {
+		t.Fatalf("extracted second.txt = %q, err %v", data, err)
+	}
+	drive(m, keyType(tea.KeyBackspace))
+
+	// 2. ZipCrypto ZIP: F5 extract prompts interactively, rejects wrong pass, extracts on right pass.
+	selectEntry(t, m, "legacy.zip")
+	drive(m, keyType(tea.KeyEnter))
+	selectEntry(t, m, "secret.txt")
+	drive(m, keyType(tea.KeyF5))
+	drive(m, keyType(tea.KeyEnter)) // starts async extract -> pauses on Archive Password
+	if m.pop == nil || m.pending.kind != "archivepass" {
+		t.Fatalf("expected archivepass prompt during ZipCrypto extract, pop=%+v pend=%+v", m.pop, m.pending)
+	}
+	// Wrong password re-prompts without leaving partial destination file.
+	typeString(m, "badpass")
+	drive(m, keyType(tea.KeyEnter))
+	if m.pop == nil || m.pending.kind != "archivepass" || !strings.Contains(strings.Join(m.pop.body, " "), "Incorrect password") {
+		t.Fatalf("expected Incorrect password re-prompt during ZipCrypto extract, pop=%+v msg=%q", m.pop, m.message)
+	}
+	if _, err := os.Stat(filepath.Join(dstDir, "secret.txt")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("wrong password should not leave extracted file behind (err=%v)", err)
+	}
+	// Esc at password prompt cancels extraction cleanly.
+	drive(m, keyType(tea.KeyEsc))
+	if m.busy || m.message != "cancelled" {
+		t.Fatalf("after Esc at extract password prompt: busy=%v msg=%q", m.busy, m.message)
+	}
+	// Retry F5 with correct password.
+	drive(m, keyType(tea.KeyF5))
+	drive(m, keyType(tea.KeyEnter))
+	typeString(m, "zippass")
+	drive(m, keyType(tea.KeyEnter))
+	if m.busy || m.pop != nil {
+		t.Fatalf("extract should finish cleanly: busy=%v pop=%+v msg=%q", m.busy, m.pop, m.message)
+	}
+	if data, err := os.ReadFile(filepath.Join(dstDir, "secret.txt")); err != nil || string(data) != strings.Repeat("zipcrypto payload line\n", 4) {
+		t.Fatalf("extracted ZipCrypto secret.txt = %q, err %v", data, err)
+	}
+}
+
+func TestSevenZipPlainEncryptedAndRemoteSFTP(t *testing.T) {
+	base := t.TempDir()
+	localDir := filepath.Join(base, "local")
+	dstDir := filepath.Join(base, "dst")
+	remoteRoot := filepath.Join(base, "remote")
+	_ = os.MkdirAll(localDir, 0o755)
+	_ = os.MkdirAll(dstDir, 0o755)
+	_ = os.MkdirAll(remoteRoot, 0o755)
+
+	writeBase64Fixture(t, filepath.Join(localDir, "plain.7z"), testPlain7zB64)
+	writeBase64Fixture(t, filepath.Join(localDir, "enc_files.7z"), testEncFiles7zB64)
+	writeBase64Fixture(t, filepath.Join(remoteRoot, "enc_hdr.7z"), testEncHdr7zB64)
+
+	m := NewModelWithDirs(localDir, dstDir).(*model)
+	m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+
+	// 1. Plain local .7z: browse, view sub/secret.txt, extract sub/.
+	selectEntry(t, m, "plain.7z")
+	drive(m, keyType(tea.KeyEnter))
+	if !m.panels[0].inArchive() {
+		t.Fatalf("failed to enter plain.7z: msg=%q", m.message)
+	}
+	selectEntry(t, m, "sub")
+	drive(m, keyType(tea.KeyEnter))
+	selectEntry(t, m, "secret.txt")
+	drive(m, keyType(tea.KeyF3))
+	if m.viewer == nil || m.viewer.lines[0] != "deep secret" {
+		t.Fatalf("7z viewer = %+v msg=%q", m.viewer, m.message)
+	}
+	drive(m, keyType(tea.KeyEsc))
+	drive(m, keyType(tea.KeyBackspace))
+	selectEntry(t, m, "sub")
+	drive(m, keyType(tea.KeyF5))
+	drive(m, keyType(tea.KeyEnter))
+	if data, err := os.ReadFile(filepath.Join(dstDir, "sub", "secret.txt")); err != nil || string(data) != "deep secret\n" {
+		t.Fatalf("extracted 7z sub/secret.txt = %q, err %v", data, err)
+	}
+	drive(m, keyType(tea.KeyBackspace))
+
+	// 2. File-encrypted .7z: browse immediately, prompt on F3, reuse cached password on F5.
+	selectEntry(t, m, "enc_files.7z")
+	drive(m, keyType(tea.KeyEnter))
+	if !m.panels[0].inArchive() || m.pop != nil {
+		t.Fatalf("enc_files.7z should browse headers without prompt, pop=%+v msg=%q", m.pop, m.message)
+	}
+	selectEntry(t, m, "hello.txt")
+	drive(m, keyType(tea.KeyF3))
+	if m.pop == nil || m.pop.kind != popPassword {
+		t.Fatalf("expected password prompt on F3 in enc_files.7z, pop=%+v", m.pop)
+	}
+	typeString(m, "wrong7z")
+	drive(m, keyType(tea.KeyEnter))
+	if m.pop == nil || !strings.Contains(strings.Join(m.pop.body, " "), "Incorrect password") {
+		t.Fatalf("expected Incorrect password prompt on enc_files.7z, pop=%+v", m.pop)
+	}
+	typeString(m, "secret7z")
+	drive(m, keyType(tea.KeyEnter))
+	if m.viewer == nil || m.viewer.lines[0] != "hello 7z" {
+		t.Fatalf("enc_files.7z viewer = %+v msg=%q", m.viewer, m.message)
+	}
+	drive(m, keyType(tea.KeyEsc))
+	// Extract hello.txt with cached password.
+	drive(m, keyType(tea.KeyF5))
+	drive(m, keyType(tea.KeyEnter))
+	if data, err := os.ReadFile(filepath.Join(dstDir, "hello.txt")); err != nil || string(data) != "hello 7z\n" {
+		t.Fatalf("extracted enc_files.7z hello.txt = %q, err %v", data, err)
+	}
+	drive(m, keyType(tea.KeyBackspace))
+
+	// 3. Header-encrypted .7z (-mhe=on) over live SFTP: prompts on Enter, retries locally, caches password.
+	connectPanelToTestSFTP(t, m, remoteRoot)
+	selectEntry(t, m, "enc_hdr.7z")
+	drive(m, keyType(tea.KeyEnter))
+	if m.pop == nil || m.pending.kind != "archivepass" {
+		t.Fatalf("expected archivepass prompt opening enc_hdr.7z over SFTP, pop=%+v pend=%+v msg=%q", m.pop, m.pending, m.message)
+	}
+	typeString(m, "nope")
+	drive(m, keyType(tea.KeyEnter))
+	if m.pop == nil || !strings.Contains(strings.Join(m.pop.body, " "), "Incorrect password") {
+		t.Fatalf("expected Incorrect password retry on enc_hdr.7z, pop=%+v", m.pop)
+	}
+	typeString(m, "secret7z")
+	drive(m, keyType(tea.KeyEnter))
+	if !m.panels[0].inArchive() || !m.panels[0].isRemote() {
+		t.Fatalf("expected remote panel inside enc_hdr.7z, inArchive=%v isRemote=%v msg=%q", m.panels[0].inArchive(), m.panels[0].isRemote(), m.message)
+	}
+	// F3 inside already-unlocked header-encrypted .7z needs no second prompt.
+	selectEntry(t, m, "hello.txt")
+	drive(m, keyType(tea.KeyF3))
+	if m.viewer == nil || m.viewer.lines[0] != "hello 7z" {
+		t.Fatalf("enc_hdr.7z F3 viewer = %+v msg=%q", m.viewer, m.message)
+	}
+	drive(m, keyType(tea.KeyEsc))
+}
+
+func TestRar5PlainEncryptedFilesAndEncryptedHeaders(t *testing.T) {
+	base := t.TempDir()
+	srcDir := filepath.Join(base, "src")
+	dstDir := filepath.Join(base, "dst")
+	_ = os.MkdirAll(srcDir, 0o755)
+	_ = os.MkdirAll(dstDir, 0o755)
+
+	writeTestRar5(t, filepath.Join(srcDir, "plain.rar"), "", false, []testArchiveFile{
+		{name: "docs/readme.txt", body: "hello rar5\n", mode: 0o644},
+	})
+	writeTestRar5(t, filepath.Join(srcDir, "enc_files.rar"), "rarpass", false, []testArchiveFile{
+		{name: "secret.txt", body: "rar file secret\n", mode: 0o644},
+	})
+	writeTestRar5(t, filepath.Join(srcDir, "enc_hdr.rar"), "hdrpass", true, []testArchiveFile{
+		{name: "top.txt", body: "rar header secret\n", mode: 0o644},
+	})
+
+	// Multi-volume detection check.
+	if !isMultiVolumeArchiveName("backup.part1.rar") || !isMultiVolumeArchiveName("archive.7z.001") {
+		t.Error("expected multi-volume archive names to be detected")
+	}
+	if isMultiVolumeArchiveName("plain.rar") || isMultiVolumeArchiveName("plain.7z") {
+		t.Error("single-volume archives misclassified as multi-volume")
+	}
+
+	m := NewModelWithDirs(srcDir, dstDir).(*model)
+	m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+
+	// 1. Plain RAR5: browse, view, extract.
+	selectEntry(t, m, "plain.rar")
+	drive(m, keyType(tea.KeyEnter))
+	if !m.panels[0].inArchive() {
+		t.Fatalf("failed to open plain.rar: msg=%q", m.message)
+	}
+	selectEntry(t, m, "docs")
+	drive(m, keyType(tea.KeyEnter))
+	selectEntry(t, m, "readme.txt")
+	drive(m, keyType(tea.KeyF3))
+	if m.viewer == nil || m.viewer.lines[0] != "hello rar5" {
+		t.Fatalf("plain.rar viewer = %+v msg=%q", m.viewer, m.message)
+	}
+	drive(m, keyType(tea.KeyEsc))
+	drive(m, keyType(tea.KeyF5))
+	drive(m, keyType(tea.KeyEnter))
+	if data, err := os.ReadFile(filepath.Join(dstDir, "readme.txt")); err != nil || string(data) != "hello rar5\n" {
+		t.Fatalf("extracted plain.rar readme.txt = %q, err %v", data, err)
+	}
+	drive(m, keyType(tea.KeyBackspace))
+	drive(m, keyType(tea.KeyBackspace))
+
+	// 2. File-encrypted RAR5: browse immediately, prompt on F5, reject wrong pass, extract on right pass.
+	selectEntry(t, m, "enc_files.rar")
+	drive(m, keyType(tea.KeyEnter))
+	if !m.panels[0].inArchive() || m.pop != nil {
+		t.Fatalf("enc_files.rar should browse without prompt, pop=%+v msg=%q", m.pop, m.message)
+	}
+	selectEntry(t, m, "secret.txt")
+	drive(m, keyType(tea.KeyF5))
+	drive(m, keyType(tea.KeyEnter))
+	if m.pop == nil || m.pending.kind != "archivepass" {
+		t.Fatalf("expected archivepass prompt extracting enc_files.rar, pop=%+v pend=%+v", m.pop, m.pending)
+	}
+	typeString(m, "wrongrar")
+	drive(m, keyType(tea.KeyEnter))
+	if m.pop == nil || !strings.Contains(strings.Join(m.pop.body, " "), "Incorrect password") {
+		t.Fatalf("expected Incorrect password prompt on enc_files.rar, pop=%+v", m.pop)
+	}
+	typeString(m, "rarpass")
+	drive(m, keyType(tea.KeyEnter))
+	if data, err := os.ReadFile(filepath.Join(dstDir, "secret.txt")); err != nil || string(data) != "rar file secret\n" {
+		t.Fatalf("extracted enc_files.rar secret.txt = %q, err %v", data, err)
+	}
+	drive(m, keyType(tea.KeyBackspace))
+
+	// 3. Header-encrypted RAR5: prompt on Enter, retry wrong pass, then browse & view cleanly.
+	selectEntry(t, m, "enc_hdr.rar")
+	drive(m, keyType(tea.KeyEnter))
+	if m.pop == nil || m.pending.kind != "archivepass" {
+		t.Fatalf("expected archivepass prompt opening enc_hdr.rar, pop=%+v pend=%+v msg=%q", m.pop, m.pending, m.message)
+	}
+	typeString(m, "badhdr")
+	drive(m, keyType(tea.KeyEnter))
+	if m.pop == nil || !strings.Contains(strings.Join(m.pop.body, " "), "Incorrect password") {
+		t.Fatalf("expected Incorrect password prompt on enc_hdr.rar, pop=%+v", m.pop)
+	}
+	typeString(m, "hdrpass")
+	drive(m, keyType(tea.KeyEnter))
+	if !m.panels[0].inArchive() {
+		t.Fatalf("failed to enter enc_hdr.rar after right password, msg=%q", m.message)
+	}
+	selectEntry(t, m, "top.txt")
+	drive(m, keyType(tea.KeyF3))
+	if m.viewer == nil || m.viewer.lines[0] != "rar header secret" {
+		t.Fatalf("enc_hdr.rar viewer = %+v msg=%q", m.viewer, m.message)
+	}
+	drive(m, keyType(tea.KeyEsc))
 }

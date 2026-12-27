@@ -852,6 +852,20 @@ func (m *model) viewSelectedFindResult(f *findDialogState, rw bool) (tea.Model, 
 			return m, nil
 		}
 		if err := m.openViewerArchiveEntry(f.archive, res.fullPath, res.size, res.mode, res.matchLine); err != nil {
+			if isArchivePasswordError(err) {
+				m.promptArchiveViewPassword(
+					f.archive,
+					res.fullPath,
+					res.size,
+					res.mode,
+					res.matchLine,
+					m.pop,
+					string(f.contentBuf),
+					f.caseSensitive,
+					errors.Is(err, errArchiveWrongPassword),
+				)
+				return m, nil
+			}
 			f.statusMsg = "view: " + err.Error()
 			return m, nil
 		}
