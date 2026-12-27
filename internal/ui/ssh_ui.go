@@ -872,7 +872,8 @@ func (m *model) finishSSHConnect(remote *remoteFS, err error) (tea.Model, tea.Cm
 	p := m.panels[m.active]
 	oldRemote := p.remote
 	oldSMB := p.smb
-	if oldRemote == nil && oldSMB == nil && !p.netBrowse {
+	oldFTP := p.ftp
+	if oldRemote == nil && oldSMB == nil && oldFTP == nil && !p.netBrowse {
 		// Remember the local directory so Disconnect returns here.
 		p.localPath = p.path
 	}
@@ -880,6 +881,7 @@ func (m *model) finishSSHConnect(remote *remoteFS, err error) (tea.Model, tea.Cm
 	p.archDir = ""
 	p.netBrowse = false
 	p.smb = nil
+	p.ftp = nil
 	p.remote = remote
 	p.path = remote.homeDir
 	p.history = []panelLoc{p.currentLoc()}
@@ -893,6 +895,9 @@ func (m *model) finishSSHConnect(remote *remoteFS, err error) (tea.Model, tea.Cm
 	if oldSMB != nil {
 		m.closeUnusedSMB(oldSMB)
 	}
+	if oldFTP != nil {
+		m.closeUnusedFTP(oldFTP)
+	}
 	if remote.saveWarn != "" {
 		m.message = "connected: " + remote.displayPrefix() + " (password not saved: " + remote.saveWarn + ")"
 	} else {
@@ -901,16 +906,17 @@ func (m *model) finishSSHConnect(remote *remoteFS, err error) (tea.Model, tea.Cm
 	return m, nil
 }
 
-// disconnectActivePanel closes the active panel's remote SFTP/SMB
+// disconnectActivePanel closes the active panel's remote SFTP/SMB/FTP
 // session (or exits Network Browser) and returns to the saved local dir.
 func (m *model) disconnectActivePanel() {
 	p := m.panels[m.active]
-	if p.remote == nil && p.smb == nil && !p.netBrowse {
+	if p.remote == nil && p.smb == nil && p.ftp == nil && !p.netBrowse {
 		m.message = "active panel is local"
 		return
 	}
 	oldRemote := p.remote
 	oldSMB := p.smb
+	oldFTP := p.ftp
 	wasNet := p.netBrowse
 
 	label := "net://local"
@@ -918,10 +924,13 @@ func (m *model) disconnectActivePanel() {
 		label = oldRemote.displayPrefix()
 	} else if oldSMB != nil {
 		label = oldSMB.displayPrefix()
+	} else if oldFTP != nil {
+		label = oldFTP.displayPrefix()
 	}
 
 	p.remote = nil
 	p.smb = nil
+	p.ftp = nil
 	p.netBrowse = false
 	p.archive = nil
 	p.archDir = ""
@@ -937,7 +946,8 @@ func (m *model) disconnectActivePanel() {
 
 	m.closeUnusedRemote(oldRemote)
 	m.closeUnusedSMB(oldSMB)
-	if wasNet && oldRemote == nil && oldSMB == nil {
+	m.closeUnusedFTP(oldFTP)
+	if wasNet && oldRemote == nil && oldSMB == nil && oldFTP == nil {
 		m.message = "closed network browser"
 	} else {
 		m.message = "disconnected: " + label
@@ -959,6 +969,7 @@ func (m *model) closeUnusedRemote(r *remoteFS) {
 func (m *model) closeAllRemotes() {
 	seenSSH := make(map[*remoteFS]bool)
 	seenSMB := make(map[*smbClient]bool)
+	seenFTP := make(map[*ftpFS]bool)
 	for _, p := range m.panels {
 		if p == nil {
 			continue
@@ -972,6 +983,11 @@ func (m *model) closeAllRemotes() {
 			seenSMB[p.smb] = true
 			_ = p.smb.Close()
 			p.smb = nil
+		}
+		if p.ftp != nil && !seenFTP[p.ftp] {
+			seenFTP[p.ftp] = true
+			_ = p.ftp.Close()
+			p.ftp = nil
 		}
 	}
 }

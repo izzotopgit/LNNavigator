@@ -140,6 +140,11 @@ var menuGroups = []menuGroup{
 				subItems: func(m *model) []menuEntry { return m.buildSSHSubmenu() },
 			},
 			{
+				label:    "FTP",
+				hotkey:   'f',
+				subItems: func(m *model) []menuEntry { return m.buildFTPSubmenu() },
+			},
+			{
 				label:    "Network",
 				hotkey:   'n',
 				subItems: func(m *model) []menuEntry { return m.buildNetworkSubmenu() },
@@ -265,6 +270,60 @@ func (m *model) buildSSHSubmenu() []menuEntry {
 				},
 				run: func(m *model) (tea.Model, tea.Cmd) {
 					return m, m.startSSHConnect(sshConnectRequest{Host: host})
+				},
+			})
+		}
+	}
+	return items
+}
+
+// buildFTPSubmenu populates the cascading Connections -> FTP submenu:
+// Quick Connect (FTP) at the top, followed by saved FTP/FTPS bookmarks
+// from ~/.config/lnn/ftp.json.
+func (m *model) buildFTPSubmenu() []menuEntry {
+	items := []menuEntry{
+		{
+			label:  "Quick Connect (FTP)...",
+			hotkey: 'q',
+			run: func(m *model) (tea.Model, tea.Cmd) {
+				m.openFTPQuickConnectDialog()
+				return m, nil
+			},
+		},
+	}
+
+	hosts := loadFTPHosts(m.ftpConfigDirPath())
+	if len(hosts) > 0 {
+		items = append(items, menuEntry{sep: true})
+		for _, h := range hosts {
+			host := h // capture loop value
+			hint := host.Host
+			if host.TLSMode != ftpTLSPlain {
+				hint = "ftps://" + host.Host
+			}
+			if hint == host.Name {
+				hint = ""
+			}
+			if runewidth.StringWidth(hint) > 18 {
+				hint = strings.TrimRight(fit(hint, 18), " ")
+			}
+			items = append(items, menuEntry{
+				label:    host.Name,
+				shortcut: hint,
+				checked: func(m *model) bool {
+					p := m.panels[m.active]
+					return p.ftp != nil && p.ftp.alias == host.Name
+				},
+				run: func(m *model) (tea.Model, tea.Cmd) {
+					return m, m.startFTPConnect(ftpDialRequest{
+						Alias:         host.Name,
+						Host:          host.Host,
+						Port:          host.Port,
+						TLSMode:       host.TLSMode,
+						SkipTLSVerify: host.SkipTLSVerify,
+						Username:      host.Username,
+						RemotePath:    host.RemotePath,
+					})
 				},
 			})
 		}

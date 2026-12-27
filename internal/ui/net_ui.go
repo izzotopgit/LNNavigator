@@ -692,13 +692,15 @@ func (m *model) finishNetDiscover(hosts []netHost, active bool, err error) (tea.
 	}
 
 	p := m.panels[m.active]
-	if !p.netBrowse && p.remote == nil && p.smb == nil {
+	if !p.netBrowse && p.remote == nil && p.smb == nil && p.ftp == nil {
 		p.localPath = p.path
 	}
 	oldRemote := p.remote
 	oldSMB := p.smb
+	oldFTP := p.ftp
 	p.remote = nil
 	p.smb = nil
+	p.ftp = nil
 	p.archive = nil
 	p.archDir = ""
 	p.netBrowse = true
@@ -715,6 +717,7 @@ func (m *model) finishNetDiscover(hosts []netHost, active bool, err error) (tea.
 
 	m.closeUnusedRemote(oldRemote)
 	m.closeUnusedSMB(oldSMB)
+	m.closeUnusedFTP(oldFTP)
 
 	smbCount := 0
 	for _, h := range hosts {
@@ -818,12 +821,14 @@ func (m *model) finishSMBConnect(cli *smbClient, err error) (tea.Model, tea.Cmd)
 	}
 
 	p := m.panels[m.active]
-	if !p.netBrowse && p.remote == nil && p.smb == nil {
+	if !p.netBrowse && p.remote == nil && p.smb == nil && p.ftp == nil {
 		p.localPath = p.path
 	}
 	oldRemote := p.remote
 	oldSMB := p.smb
+	oldFTP := p.ftp
 	p.remote = nil
+	p.ftp = nil
 	p.archive = nil
 	p.archDir = ""
 	p.netBrowse = false
@@ -847,6 +852,9 @@ func (m *model) finishSMBConnect(cli *smbClient, err error) (tea.Model, tea.Cmd)
 		if oldSMB != nil && oldSMB != cli {
 			m.closeUnusedSMB(oldSMB)
 		}
+		if oldFTP != nil {
+			m.closeUnusedFTP(oldFTP)
+		}
 		m.message = "smb: " + readErr.Error()
 		m.openErrorPopup("SMB Share Error", fmt.Sprintf("Cannot read share %q on %s:\n%s", failedShare, cli.alias, readErr.Error()))
 		return m, nil
@@ -858,6 +866,9 @@ func (m *model) finishSMBConnect(cli *smbClient, err error) (tea.Model, tea.Cmd)
 	}
 	if oldSMB != nil && oldSMB != cli {
 		m.closeUnusedSMB(oldSMB)
+	}
+	if oldFTP != nil {
+		m.closeUnusedFTP(oldFTP)
 	}
 
 	if cli.saveWarn != "" {
@@ -1005,6 +1016,7 @@ func (m *model) clearBusyState() {
 	m.hostKeyReply = nil
 	m.passwordReply = nil
 	m.smbCredsReply = nil
+	m.ftpCredsReply = nil
 	m.opLabel, m.opSubj, m.opSelectAfter = "", "", ""
 	m.resetOpProgress()
 }

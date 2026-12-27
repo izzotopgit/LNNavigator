@@ -119,6 +119,8 @@ func (m *model) openViewer(rw bool) (tea.Model, tea.Cmd) {
 		m.message = "view: " + err.Error()
 		if p.isSMB() {
 			m.openErrorPopup("SMB Error", "view: "+err.Error())
+		} else if p.isFTP() {
+			m.openErrorPopup("FTP Error", "view: "+err.Error())
 		}
 		return m, nil
 	}
