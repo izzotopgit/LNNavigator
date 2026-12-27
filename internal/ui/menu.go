@@ -118,6 +118,11 @@ var menuGroups = []menuGroup{
 			{label: "Move / Rename", hotkey: 'm', shortcut: "F6", run: func(m *model) (tea.Model, tea.Cmd) { return m.startMove() }},
 			{label: "Make Directory", hotkey: 'k', shortcut: "F7", run: func(m *model) (tea.Model, tea.Cmd) { return m.startMkdir() }},
 			{label: "Delete", hotkey: 'd', shortcut: "F8", run: func(m *model) (tea.Model, tea.Cmd) { return m.startDelete() }},
+			{sep: true},
+			{label: "Select group...", hotkey: 's', shortcut: "+", run: func(m *model) (tea.Model, tea.Cmd) { m.startMaskSelect(true); return m, nil }},
+			{label: "Unselect group...", hotkey: 'u', shortcut: "-", run: func(m *model) (tea.Model, tea.Cmd) { m.startMaskSelect(false); return m, nil }},
+			{label: "Invert selection", hotkey: 'i', shortcut: "*", run: func(m *model) (tea.Model, tea.Cmd) { m.invertActiveSelection(); return m, nil }},
+			{label: "Unselect all", hotkey: 'n', run: func(m *model) (tea.Model, tea.Cmd) { m.clearActiveSelection(); return m, nil }},
 		},
 	},
 	{

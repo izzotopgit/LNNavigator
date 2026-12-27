@@ -52,18 +52,20 @@ type model struct {
 	netDiscover    netDiscoverFunc
 
 	// background file operation / SSH / SMB / LAN scan state
-	busy          bool
-	opLabel       string // "copying", "moving", "deleting", "connecting", "scanning"
-	opSubj        string // subject of the operation (entry name, host alias, scan scope)
-	opSelectAfter string // if non-empty, select this entry in active panel on success
-	opDoneN       int64
-	opTotalN      int64
-	opCh          chan tea.Msg
-	opCancel      context.CancelFunc
-	conflictReply chan conflictAction   // non-nil while worker is paused on File Exists dialog
-	hostKeyReply  chan bool             // non-nil while SSH dial is paused on Unknown Host Key dialog
-	passwordReply chan sshPasswordReply // non-nil while SSH dial is paused on Password dialog
-	smbCredsReply chan smbCredsReply    // non-nil while SMB dial is paused on SMB Credentials dialog
+	busy             bool
+	opLabel          string // "copying", "moving", "deleting", "connecting", "scanning"
+	opSubj           string // subject of the operation (entry name, host alias, scan scope)
+	opSelectAfter    string // if non-empty, select this entry in active panel on success
+	opClearTagsPanel int    // panel index whose tags should clear on op success (-1 = none)
+	lastSelectMask   string // remembered wildcard mask for +/- selection dialogs
+	opDoneN          int64
+	opTotalN         int64
+	opCh             chan tea.Msg
+	opCancel         context.CancelFunc
+	conflictReply    chan conflictAction   // non-nil while worker is paused on File Exists dialog
+	hostKeyReply     chan bool             // non-nil while SSH dial is paused on Unknown Host Key dialog
+	passwordReply    chan sshPasswordReply // non-nil while SSH dial is paused on Password dialog
+	smbCredsReply    chan smbCredsReply    // non-nil while SMB dial is paused on SMB Credentials dialog
 
 	// modal popup state (DN-style floating dialogs); nil = none open.
 	pop     *popup
@@ -94,11 +96,12 @@ func NewModel(startDir string) tea.Model {
 func NewModelWithDirs(leftDir, rightDir string) tea.Model {
 	themes := builtinLoadedThemes()
 	return &model{
-		panels:   [2]*panel{newPanel(leftDir), newPanel(rightDir)},
-		themes:   themes,
-		theme:    themes[0].theme,
-		themeIdx: 0,
-		now:      time.Now,
+		panels:           [2]*panel{newPanel(leftDir), newPanel(rightDir)},
+		themes:           themes,
+		theme:            themes[0].theme,
+		themeIdx:         0,
+		now:              time.Now,
+		opClearTagsPanel: -1,
 	}
 }
 
@@ -367,6 +370,22 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.toggleAttr()
 			return m, nil
 
+		case "insert", "ctrl+t":
+			m.toggleTagAtCursor()
+			return m, nil
+
+		case "+":
+			m.startMaskSelect(true)
+			return m, nil
+
+		case "-":
+			m.startMaskSelect(false)
+			return m, nil
+
+		case "*":
+			m.invertActiveSelection()
+			return m, nil
+
 		case "f1":
 			m.openHelpPopup()
 			return m, nil
@@ -575,6 +594,97 @@ func (m *model) cycleSort() {
 	m.setSortMode((p.sortMode + 1) % len(sortModeNames))
 }
 
+// toggleTagAtCursor toggles the focused entry's tag and advances the
+// cursor down by one row (classic DN Insert behavior).
+func (m *model) toggleTagAtCursor() {
+	p := m.panels[m.active]
+	if !p.canTag() {
+		m.message = "cannot tag items here"
+		return
+	}
+	p.toggleTagAtCursor(m.listHeight())
+	m.message = ""
+}
+
+// startMaskSelect opens the DN Select (+) or Unselect (-) wildcard mask dialog.
+func (m *model) startMaskSelect(selectMode bool) {
+	p := m.panels[m.active]
+	if !p.canTag() {
+		m.message = "cannot tag items here"
+		return
+	}
+	prefill := m.lastSelectMask
+	if prefill == "" {
+		prefill = "*"
+	}
+	if selectMode {
+		m.openInputPopup("Select", "Select files matching mask (use ; for multiple):", prefill)
+		m.pop.checkLabel = "Include directories"
+	} else {
+		m.openInputPopup("Unselect", "Unselect items matching mask (use ; for multiple):", prefill)
+	}
+	m.pop.replaceOnType = true
+	m.pending = pendingOp{kind: "maskselect", selectMode: selectMode}
+}
+
+// commitMaskSelect applies the entered wildcard mask to the active panel.
+func (m *model) commitMaskSelect(p *popup, selectMode bool) (tea.Model, tea.Cmd) {
+	mask := strings.TrimSpace(string(p.buf))
+	if mask == "" {
+		m.message = ""
+		return m, nil
+	}
+	m.lastSelectMask = mask
+	ap := m.panels[m.active]
+	matched, err := ap.selectByMask(mask, selectMode, p.saveChecked)
+	if err != nil {
+		m.message = err.Error()
+		return m, nil
+	}
+	count, _, _ := ap.tagStats()
+	if selectMode {
+		m.message = fmt.Sprintf("selected %d matching (%d tagged)", matched, count)
+	} else {
+		m.message = fmt.Sprintf("unselected %d matching (%d tagged)", matched, count)
+	}
+	return m, nil
+}
+
+// invertActiveSelection flips file tags on the active panel (* key).
+func (m *model) invertActiveSelection() {
+	p := m.panels[m.active]
+	if !p.canTag() {
+		m.message = "cannot tag items here"
+		return
+	}
+	n := p.invertSelection()
+	if n == 0 {
+		m.message = "selection cleared"
+	} else {
+		m.message = fmt.Sprintf("inverted selection (%d tagged)", n)
+	}
+}
+
+// clearActiveSelection clears all tags on the active panel.
+func (m *model) clearActiveSelection() {
+	p := m.panels[m.active]
+	p.clearTags()
+	m.message = "selection cleared"
+}
+
+// activeOpTargets returns the batch of tagged entries when one or more
+// entries are tagged on the active panel, otherwise the focused entry.
+func (m *model) activeOpTargets() ([]entry, bool) {
+	p := m.panels[m.active]
+	if tagged := p.taggedEntries(); len(tagged) > 0 {
+		return tagged, true
+	}
+	if e, ok := m.currentTarget(); ok {
+		return []entry{e}, false
+	}
+	return nil, false
+}
+
 // currentTarget returns the entry under the cursor of the active panel.
 // Synthetic ".." rows and directory read error rows are not valid targets.
 func (m *model) currentTarget() (entry, bool) {
@@ -592,7 +702,8 @@ func (m *model) currentTarget() (entry, bool) {
 // startCopy (F5) opens DN's Copy (or Extract) dialog pre-filled with
 // the opposite panel's directory (or the entry's own name when both
 // panels show the same directory on the same filesystem, allowing
-// in-place duplication). Works across local and remote SFTP panels.
+// in-place duplication). When entries are tagged, copies/extracts all
+// tagged entries in a single batch.
 func (m *model) startCopy() tea.Cmd {
 	p := m.panels[m.active]
 	if p.isVirtualBrowser() {
@@ -603,8 +714,8 @@ func (m *model) startCopy() tea.Cmd {
 		}
 		return nil
 	}
-	e, ok := m.currentTarget()
-	if !ok {
+	targets, fromTags := m.activeOpTargets()
+	if len(targets) == 0 {
 		m.message = "nothing to copy"
 		return nil
 	}
@@ -620,6 +731,21 @@ func (m *model) startCopy() tea.Cmd {
 	dstFS := other.fs()
 	dstLabel := other.remotePrefix()
 	if p.inArchive() {
+		if len(targets) > 1 {
+			inners := make([]string, len(targets))
+			for i, e := range targets {
+				inners[i] = joinInner(p.archDir, e.name)
+			}
+			m.openCopyMoveBatchDialog("extract", len(inners), other.path, other.path, dstLabel)
+			m.pending.srcFS = hostFS
+			m.pending.dstFS = dstFS
+			m.pending.dstDir = other.path
+			m.pending.archive = p.archive
+			m.pending.archInners = inners
+			m.pending.clearTags = fromTags
+			return nil
+		}
+		e := targets[0]
 		inner := joinInner(p.archDir, e.name)
 		m.openCopyMoveDialog("extract", inner, other.path, e.name, other.path, dstLabel)
 		m.pending.srcFS = hostFS
@@ -627,11 +753,32 @@ func (m *model) startCopy() tea.Cmd {
 		m.pending.dstDir = other.path
 		m.pending.archive = p.archive
 		m.pending.archInner = inner
+		m.pending.clearTags = fromTags
 		return nil
 	}
 	srcFS := p.fs()
-	src := srcFS.Join(p.path, e.name)
 	sameFS := srcFS.ID() == dstFS.ID()
+	if !sameFS && !other.isRemote() && p.isRemote() {
+		dstLabel = "local"
+	}
+	if len(targets) > 1 {
+		srcs := make([]string, len(targets))
+		for i, e := range targets {
+			srcs[i] = srcFS.Join(p.path, e.name)
+		}
+		if sameFS && srcFS.Clean(other.path) == srcFS.Clean(p.path) {
+			dstLabel = ""
+		}
+		m.openCopyMoveBatchDialog("copy", len(srcs), p.path, other.path, dstLabel)
+		m.pending.srcFS = srcFS
+		m.pending.dstFS = dstFS
+		m.pending.dstDir = other.path
+		m.pending.srcs = srcs
+		m.pending.clearTags = fromTags
+		return nil
+	}
+	e := targets[0]
+	src := srcFS.Join(p.path, e.name)
 	prefill := other.path
 	if sameFS && srcFS.Clean(other.path) == srcFS.Clean(p.path) {
 		prefill = e.name
@@ -640,20 +787,18 @@ func (m *model) startCopy() tea.Cmd {
 		m.message = "cannot copy directory into itself"
 		return nil
 	}
-	if !sameFS && !other.isRemote() && p.isRemote() {
-		dstLabel = "local"
-	}
 	m.openCopyMoveDialog("copy", src, p.path, e.name, prefill, dstLabel)
 	m.pending.srcFS = srcFS
 	m.pending.dstFS = dstFS
 	m.pending.dstDir = other.path
+	m.pending.clearTags = fromTags
 	return nil
 }
 
 // startMove (F6) opens DN's Rename / Move dialog pre-filled with the
 // opposite panel's directory (or the entry's own name when both panels
 // show the same directory on the same filesystem for in-place rename).
-// Works across local and remote SFTP panels.
+// When entries are tagged, moves all tagged entries in a single batch.
 func (m *model) startMove() (tea.Model, tea.Cmd) {
 	p := m.panels[m.active]
 	if p.isVirtualBrowser() {
@@ -664,8 +809,8 @@ func (m *model) startMove() (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	}
-	e, ok := m.currentTarget()
-	if !ok {
+	targets, _ := m.activeOpTargets()
+	if len(targets) == 0 {
 		m.message = "nothing to move"
 		return m, nil
 	}
@@ -680,9 +825,28 @@ func (m *model) startMove() (tea.Model, tea.Cmd) {
 	}
 	srcFS := p.fs()
 	dstFS := other.fs()
-	src := srcFS.Join(p.path, e.name)
 	sameFS := srcFS.ID() == dstFS.ID()
 	dstLabel := other.remotePrefix()
+	if !sameFS && !other.isRemote() && p.isRemote() {
+		dstLabel = "local"
+	}
+	if len(targets) > 1 {
+		srcs := make([]string, len(targets))
+		for i, e := range targets {
+			srcs[i] = srcFS.Join(p.path, e.name)
+		}
+		if sameFS && srcFS.Clean(other.path) == srcFS.Clean(p.path) {
+			dstLabel = ""
+		}
+		m.openCopyMoveBatchDialog("move", len(srcs), p.path, other.path, dstLabel)
+		m.pending.srcFS = srcFS
+		m.pending.dstFS = dstFS
+		m.pending.dstDir = other.path
+		m.pending.srcs = srcs
+		return m, nil
+	}
+	e := targets[0]
+	src := srcFS.Join(p.path, e.name)
 	prefill := other.path
 	if sameFS && srcFS.Clean(other.path) == srcFS.Clean(p.path) {
 		prefill = e.name
@@ -691,14 +855,35 @@ func (m *model) startMove() (tea.Model, tea.Cmd) {
 		m.message = "cannot move directory into itself"
 		return m, nil
 	}
-	if !sameFS && !other.isRemote() && p.isRemote() {
-		dstLabel = "local"
-	}
 	m.openCopyMoveDialog("move", src, p.path, e.name, prefill, dstLabel)
 	m.pending.srcFS = srcFS
 	m.pending.dstFS = dstFS
 	m.pending.dstDir = other.path
 	return m, nil
+}
+
+// resolveBatchDstDir resolves the destination directory path on dstFS
+// for a multi-item batch copy, move, or extract operation.
+func resolveBatchDstDir(srcFS, dstFS fileSystem, srcDir, dstDir, raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	if srcFS == nil {
+		srcFS = hostFS
+	}
+	if dstFS == nil {
+		dstFS = hostFS
+	}
+	target := raw
+	if !dstFS.IsAbs(target) {
+		base := srcDir
+		if srcFS.ID() != dstFS.ID() && dstDir != "" {
+			base = dstDir
+		}
+		target = dstFS.Join(base, target)
+	}
+	return dstFS.Clean(target)
 }
 
 // resolveCopyMoveDst resolves the user-entered local destination path
@@ -755,6 +940,56 @@ func (m *model) commitCopyMoveDialog(p *popup, pend pendingOp) (tea.Model, tea.C
 		dstFS = hostFS
 	}
 
+	if pend.batch {
+		dstDir := resolveBatchDstDir(srcFS, dstFS, pend.srcDir, pend.dstDir, string(p.buf))
+		if dstDir == "" {
+			m.message = ""
+			return m, nil
+		}
+		if info, err := dstFS.Stat(dstDir); err == nil && !info.IsDir() {
+			m.message = "destination must be a directory for multiple items"
+			return m, nil
+		}
+		m.opSelectAfter = ""
+		if pend.kind == "extract" {
+			if pend.clearTags {
+				m.opClearTagsPanel = m.active
+			}
+			return m, m.startOp("extracting", pend.name, func(ctx context.Context, rep reporter, ask conflictResolver) (opStats, error) {
+				return extractManyArchiveToFS(ctx, pend.archive, pend.archInners, dstFS, dstDir, copyOpts{mode: mode, rep: rep, onConflict: ask})
+			})
+		}
+		sameFS := srcFS.ID() == dstFS.ID()
+		if sameFS {
+			if srcFS.Clean(dstDir) == srcFS.Clean(pend.srcDir) {
+				m.message = "source and destination are the same"
+				return m, nil
+			}
+			for _, src := range pend.srcs {
+				dst := dstFS.Join(dstDir, srcFS.Base(src))
+				if info, err := srcFS.Lstat(src); err == nil && info.IsDir() && srcFS.IsSubpath(src, dst) {
+					if pend.kind == "copy" {
+						m.message = "cannot copy directory into itself"
+					} else {
+						m.message = "cannot move directory into itself"
+					}
+					return m, nil
+				}
+			}
+		}
+		if pend.kind == "copy" {
+			if pend.clearTags {
+				m.opClearTagsPanel = m.active
+			}
+			return m, m.startOp("copying", pend.name, func(ctx context.Context, rep reporter, ask conflictResolver) (opStats, error) {
+				return copyManyBetween(ctx, srcFS, pend.srcs, dstFS, dstDir, copyOpts{mode: mode, rep: rep, onConflict: ask})
+			})
+		}
+		return m, m.startOp("moving", pend.name, func(ctx context.Context, rep reporter, ask conflictResolver) (opStats, error) {
+			return moveManyBetween(ctx, srcFS, pend.srcs, dstFS, dstDir, copyOpts{mode: mode, rep: rep, onConflict: ask})
+		})
+	}
+
 	if pend.kind == "extract" {
 		dst := resolveCopyMoveDstFS(hostFS, dstFS, pend.name, pend.srcDir, pend.dstDir, string(p.buf))
 		if dst == "" {
@@ -762,6 +997,9 @@ func (m *model) commitCopyMoveDialog(p *popup, pend pendingOp) (tea.Model, tea.C
 			return m, nil
 		}
 		m.opSelectAfter = ""
+		if pend.clearTags {
+			m.opClearTagsPanel = m.active
+		}
 		return m, m.startOp("extracting", pend.name, func(ctx context.Context, rep reporter, ask conflictResolver) (opStats, error) {
 			return extractArchiveToFS(ctx, pend.archive, pend.archInner, dstFS, dst, copyOpts{mode: mode, rep: rep, onConflict: ask})
 		})
@@ -798,6 +1036,9 @@ func (m *model) commitCopyMoveDialog(p *popup, pend pendingOp) (tea.Model, tea.C
 
 	if pend.kind == "copy" {
 		m.opSelectAfter = selectAfter
+		if pend.clearTags {
+			m.opClearTagsPanel = m.active
+		}
 		return m, m.startOp("copying", pend.name, func(ctx context.Context, rep reporter, ask conflictResolver) (opStats, error) {
 			return copyBetween(ctx, srcFS, pend.src, dstFS, dst, copyOpts{mode: mode, rep: rep, onConflict: ask})
 		})
@@ -846,7 +1087,7 @@ func (m *model) startMkdir() (tea.Model, tea.Cmd) {
 }
 
 // startDelete (F8) raises a red DN danger dialog confirming deletion
-// (safe default: No).
+// (safe default: No). Deletes all tagged entries when any are tagged.
 func (m *model) startDelete() (tea.Model, tea.Cmd) {
 	p := m.panels[m.active]
 	if p.inArchive() {
@@ -857,12 +1098,34 @@ func (m *model) startDelete() (tea.Model, tea.Cmd) {
 		m.message = "cannot delete from network/share list"
 		return m, nil
 	}
-	e, ok := m.currentTarget()
-	if !ok {
+	targets, _ := m.activeOpTargets()
+	if len(targets) == 0 {
 		m.message = "nothing to delete"
 		return m, nil
 	}
 	fsys := p.fs()
+	if len(targets) > 1 {
+		srcs := make([]string, len(targets))
+		for i, e := range targets {
+			srcs[i] = fsys.Join(p.path, e.name)
+		}
+		m.openButtonsPopup(
+			"Delete",
+			fmt.Sprintf("Do you really want to delete %d selected items?", len(srcs)),
+			[]string{"Yes", "No"},
+			1,
+			true,
+		)
+		m.pending = pendingOp{
+			kind:  "delete",
+			srcFS: fsys,
+			srcs:  srcs,
+			name:  fmt.Sprintf("%d items", len(srcs)),
+			batch: true,
+		}
+		return m, nil
+	}
+	e := targets[0]
 	m.openButtonsPopup(
 		"Delete",
 		fmt.Sprintf("Do you really want to delete %q?", e.name),
@@ -909,6 +1172,17 @@ func (m *model) startDeleteOp(srcFS fileSystem, src string) (tea.Model, tea.Cmd)
 	}
 	return m, m.startOp("deleting", srcFS.Base(src), func(ctx context.Context, _ reporter, _ conflictResolver) (opStats, error) {
 		return opStats{}, removeBetween(ctx, srcFS, src)
+	})
+}
+
+// startDeleteManyOp removes multiple targets on srcFS in the background.
+func (m *model) startDeleteManyOp(srcFS fileSystem, srcs []string) (tea.Model, tea.Cmd) {
+	if srcFS == nil {
+		srcFS = hostFS
+	}
+	subj := fmt.Sprintf("%d items", len(srcs))
+	return m, m.startOp("deleting", subj, func(ctx context.Context, rep reporter, _ conflictResolver) (opStats, error) {
+		return opStats{}, removeManyBetween(ctx, srcFS, srcs, rep)
 	})
 }
 
@@ -961,13 +1235,18 @@ func (m *model) startOp(label, subj string, fn opFunc) tea.Cmd {
 
 // finishOp clears the busy state after an operation and refreshes panels.
 func (m *model) finishOp(stats opStats, err error) (tea.Model, tea.Cmd) {
-	label, subj, selectAfter := m.opLabel, m.opSubj, m.opSelectAfter
+	label, subj, selectAfter, clearTagsPanel := m.opLabel, m.opSubj, m.opSelectAfter, m.opClearTagsPanel
 	m.busy = false
 	m.opCh = nil
 	m.opCancel = nil
 	m.conflictReply = nil
 	m.opLabel, m.opSubj, m.opSelectAfter = "", "", ""
+	m.opClearTagsPanel = -1
 	m.opDoneN, m.opTotalN = 0, 0
+
+	if err == nil && clearTagsPanel >= 0 && clearTagsPanel < len(m.panels) {
+		m.panels[clearTagsPanel].clearTags()
+	}
 
 	for i, p := range m.panels {
 		if i == m.active && err == nil && selectAfter != "" && (stats.copied > 0 || stats.appended > 0) {
@@ -1049,7 +1328,7 @@ func (m *model) waitOp() tea.Cmd {
 func (m *model) progressText() string {
 	if m.opTotalN > 0 {
 		pct := float64(m.opDoneN) / float64(m.opTotalN) * 100
-		if m.opLabel == "scanning" {
+		if m.opLabel == "scanning" || m.opLabel == "deleting" {
 			return fmt.Sprintf("%s %s: %d / %d (%.0f%%)", m.opLabel, m.opSubj,
 				m.opDoneN, m.opTotalN, pct)
 		}

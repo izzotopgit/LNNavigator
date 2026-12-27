@@ -219,6 +219,29 @@ func (m *model) mainMouse(msg tea.MouseMsg, w, h int) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
+	// Right-click on a panel entry row toggles its selection tag.
+	if msg.Button == tea.MouseButtonRight {
+		m.lastClickTime = time.Time{}
+		if msg.Y >= 3 && msg.Y < 3+lh {
+			p := m.panels[panelIdx]
+			px := msg.X - panelLeft
+			m.active = panelIdx
+			if px >= 1 && px <= pw-2 {
+				if idx, ok := panelEntryAt(p, pw-2, px-1, msg.Y-3, lh); ok && idx >= 0 && idx < len(p.entries) {
+					p.cursor = idx
+					p.ensureVisible(lh)
+					if p.canTag() {
+						p.toggleTagAt(idx)
+						m.message = ""
+					} else {
+						m.message = "cannot tag items here"
+					}
+				}
+			}
+		}
+		return m, nil
+	}
+
 	if msg.Button != tea.MouseButtonLeft {
 		return m, nil
 	}
@@ -568,11 +591,13 @@ func (m *model) popupMouse(msg tea.MouseMsg, w, h int) (tea.Model, tea.Cmd) {
 
 	switch p.kind {
 	case popInput, popPassword:
-		if p.kind == popPassword && p.canSave && inInnerX {
+		hasCheckbox := (p.kind == popPassword && p.canSave) || (p.kind == popInput && p.checkLabel != "")
+		if hasCheckbox && inInnerX {
 			if hit.inputRow >= 0 && boxRow == hit.inputRow {
 				p.focusSave = false
 			} else if hit.saveRow >= 0 && boxRow == hit.saveRow {
 				p.focusSave = true
+				p.replaceOnType = false
 				p.saveChecked = !p.saveChecked
 			}
 		}

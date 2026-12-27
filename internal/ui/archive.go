@@ -474,6 +474,85 @@ func extractArchiveToFS(ctx context.Context, afs *archiveFS, innerPath string, d
 	return c.stats, err
 }
 
+// extractManyArchiveToFS extracts multiple archive entries into dstDir
+// on dstFS using a single shared copier so overwrite-all/skip-all
+// choices and byte progress span the entire batch.
+func extractManyArchiveToFS(ctx context.Context, afs *archiveFS, innerPaths []string, dstFS fileSystem, dstDir string, opts copyOpts) (opStats, error) {
+	if len(innerPaths) == 0 {
+		return opStats{}, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return opStats{}, err
+	}
+	if dstDirInfo, err := dstFS.Stat(dstDir); err == nil && !dstDirInfo.IsDir() {
+		return opStats{}, fmt.Errorf("destination %q is not a directory", dstFS.Base(dstDir))
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return opStats{}, err
+	}
+
+	roots := make([]archiveEntry, len(innerPaths))
+	dsts := make([]string, len(innerPaths))
+	var total int64
+	for i, inner := range innerPaths {
+		rootEntry, ok := afs.stat(inner)
+		if !ok {
+			return opStats{}, fmt.Errorf("entry not found in archive: %s", inner)
+		}
+		dst := dstFS.Join(dstDir, rootEntry.name)
+		if dstInfo, dstErr := dstFS.Lstat(dst); dstErr == nil {
+			if rootEntry.isDir && !dstInfo.IsDir() {
+				return opStats{}, fmt.Errorf("cannot overwrite non-directory %q with directory", dstFS.Base(dst))
+			}
+			if !rootEntry.isDir && dstInfo.IsDir() {
+				return opStats{}, fmt.Errorf("cannot overwrite directory %q with file", dstFS.Base(dst))
+			}
+		} else if !errors.Is(dstErr, os.ErrNotExist) {
+			return opStats{}, dstErr
+		}
+		roots[i] = rootEntry
+		dsts[i] = dst
+		total += afs.subtreeTotalSize(inner)
+	}
+
+	if err := dstFS.MkdirAll(dstDir, 0o755); err != nil {
+		return opStats{}, err
+	}
+
+	c := &copier{
+		srcFS:      hostFS,
+		dstFS:      dstFS,
+		mode:       opts.mode,
+		rep:        opts.rep,
+		onConflict: opts.onConflict,
+		total:      total,
+	}
+	for i, rootEntry := range roots {
+		if err := ctx.Err(); err != nil {
+			return c.stats, err
+		}
+		dst := dsts[i]
+		if rootEntry.isDir {
+			mode := rootEntry.mode.Perm()
+			if mode == 0 {
+				mode = 0o755
+			}
+			if err := dstFS.MkdirAll(dst, mode); err != nil {
+				return c.stats, err
+			}
+		}
+		var err error
+		if afs.kind == archZip {
+			err = c.extractZip(ctx, afs, rootEntry, dst)
+		} else {
+			err = c.extractTar(ctx, afs, rootEntry, dst)
+		}
+		if err != nil {
+			return c.stats, err
+		}
+	}
+	return c.stats, nil
+}
+
 // mapArchiveTarget maps a member's normalized archive path to its
 // destination path on dstFS and display relative name, ensuring Zip-Slip safety.
 func mapArchiveTarget(dstFS fileSystem, root archiveEntry, memberPath, dst string) (hostDst, relName string, ok bool) {
