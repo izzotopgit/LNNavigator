@@ -76,8 +76,11 @@ type model struct {
 	smbCredsReply    chan smbCredsReply    // non-nil while SMB dial is paused on SMB Credentials dialog
 
 	// modal popup state (DN-style floating dialogs); nil = none open.
-	pop     *popup
-	pending pendingOp
+	pop       *popup
+	pending   pendingOp
+	findSeq   uint64
+	lastFind  findHistory
+	savedFind *findDialogState
 
 	// top pull-down menu state (F9); nil when closed.
 	menu *menuState
@@ -257,6 +260,12 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case shellExecDoneMsg:
 		return m.finishShellExec(msg)
+
+	case findUpdateMsg:
+		return m.handleFindUpdate(msg)
+
+	case findDoneMsg:
+		return m.handleFindDone(msg)
 
 	case tea.MouseMsg:
 		return m.handleMouse(msg)
@@ -442,6 +451,10 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 		case "f7":
 			return m.startMkdir()
+
+		case "alt+f7", "ctrl+f":
+			m.openFindDialog()
+			return m, nil
 
 		case "f8":
 			return m.startDelete()

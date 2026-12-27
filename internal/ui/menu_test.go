@@ -42,16 +42,17 @@ func TestMenuF9OpenNavigateAndClose(t *testing.T) {
 		t.Fatalf("after cycling right barIdx = %d, want 0", m.menu.barIdx)
 	}
 
-	// Down skips separator rows inside File menu (View -> Edit -> [sep] -> Command line).
+	// Down skips separator rows inside File menu (View -> Edit -> Find file -> [sep] -> Command line).
 	drive(m, tea.KeyMsg{Type: tea.KeyDown}) // Edit (1)
-	drive(m, tea.KeyMsg{Type: tea.KeyDown}) // skips sep (2), lands on Command line (3)
-	if m.menu.itemIdx != 3 {
-		t.Fatalf("itemIdx after skipping sep = %d, want 3 (Command line)", m.menu.itemIdx)
+	drive(m, tea.KeyMsg{Type: tea.KeyDown}) // Find file... (2)
+	drive(m, tea.KeyMsg{Type: tea.KeyDown}) // skips sep (3), lands on Command line (4)
+	if m.menu.itemIdx != 4 {
+		t.Fatalf("itemIdx after skipping sep = %d, want 4 (Command line)", m.menu.itemIdx)
 	}
-	// Up skips separator back to Edit (1).
+	// Up skips separator back to Find file... (2).
 	drive(m, tea.KeyMsg{Type: tea.KeyUp})
-	if m.menu.itemIdx != 1 {
-		t.Fatalf("itemIdx after up skipping sep = %d, want 1 (Edit)", m.menu.itemIdx)
+	if m.menu.itemIdx != 2 {
+		t.Fatalf("itemIdx after up skipping sep = %d, want 2 (Find file...)", m.menu.itemIdx)
 	}
 
 	// F9 or Esc closes the menu.

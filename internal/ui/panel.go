@@ -1057,6 +1057,62 @@ func (p *panel) gotoRemoteDir(dirPath string) {
 	p.reloadFresh()
 }
 
+// jumpToDirSelect moves a local, SFTP, or mounted SMB panel to dirPath
+// and places the cursor on name, recording the move in history (unless
+// already in dirPath) and rolling back cleanly if dirPath is unreadable.
+func (p *panel) jumpToDirSelect(dirPath, name string, height int) error {
+	fsys := p.fs()
+	clean := fsys.Clean(dirPath)
+	if p.smb != nil && p.smb.shareName != "" && (clean == "." || clean == "") {
+		clean = "/"
+	}
+	prevPath := p.path
+	prevLocal := p.localPath
+	prevArch := p.archive
+	prevArchDir := p.archDir
+	sameDir := prevArch == nil && fsys.Clean(prevPath) == clean
+
+	p.archive = nil
+	p.archDir = ""
+	p.path = clean
+	if !p.isRemote() {
+		p.localPath = clean
+	}
+	p.reloadSelect(name, false)
+	if p.lastErr != nil {
+		err := p.lastErr
+		p.path = prevPath
+		p.localPath = prevLocal
+		p.archive = prevArch
+		p.archDir = prevArchDir
+		p.reload()
+		p.ensureVisible(height)
+		return err
+	}
+	if !sameDir {
+		p.pushHistory(p.currentLoc())
+	}
+	p.ensureVisible(height)
+	return nil
+}
+
+// jumpToArchiveSelect navigates the panel to innerDir inside afs and
+// places the cursor on name, updating panel directory history.
+func (p *panel) jumpToArchiveSelect(afs *archiveFS, innerDir, name string, height int) error {
+	if afs == nil {
+		return errors.New("archive is not open")
+	}
+	sameLoc := p.archive == afs && p.archDir == innerDir
+	p.archive = afs
+	p.archDir = innerDir
+	p.reloadSelect(name, false)
+	if !sameLoc {
+		p.pushHistory(p.currentLoc())
+	}
+	p.ensureVisible(height)
+	return nil
+}
+
 // pushHistory appends loc to the directory history stack, truncating
 // any forward entries after histIdx (browser-style).
 func (p *panel) pushHistory(loc panelLoc) {

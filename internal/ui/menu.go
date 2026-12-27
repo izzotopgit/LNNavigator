@@ -58,6 +58,7 @@ var menuGroups = []menuGroup{
 		items: []menuEntry{
 			{label: "View", hotkey: 'v', shortcut: "F3", run: func(m *model) (tea.Model, tea.Cmd) { return m.openViewer(false) }},
 			{label: "Edit", hotkey: 'e', shortcut: "F4", run: func(m *model) (tea.Model, tea.Cmd) { return m.openViewer(true) }},
+			{label: "Find file...", hotkey: 'f', shortcut: "Alt+F7", run: func(m *model) (tea.Model, tea.Cmd) { m.openFindDialog(); return m, nil }},
 			{sep: true},
 			{label: "Command line", hotkey: 'c', shortcut: ":", run: func(m *model) (tea.Model, tea.Cmd) { m.focusCmdLine(); return m, nil }},
 			{label: "Toggle output", hotkey: 'o', shortcut: "Ctrl+O", run: func(m *model) (tea.Model, tea.Cmd) { return m, m.openOutputScreen() }},

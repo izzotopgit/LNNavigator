@@ -99,39 +99,62 @@ func (m *model) openViewer(rw bool) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		innerPath := joinInner(p.archDir, e.name)
-		data, trunc, err := p.archive.readEntry(innerPath, maxViewBytes)
-		if err != nil {
+		if err := m.openViewerArchiveEntry(p.archive, innerPath, e.size, e.mode, 0); err != nil {
 			m.message = "view: " + err.Error()
 			return m, nil
 		}
-		v := &viewer{
-			path:     p.archive.filePath + ":/" + innerPath,
-			fileMode: e.mode.Perm(),
-			fileSize: e.size,
-			rw:       false,
-			trunc:    trunc,
-		}
-		text := strings.ReplaceAll(string(data), "\r\n", "\n")
-		v.lines = strings.Split(text, "\n")
-		if v.trunc {
-			v.lines = append(v.lines, "... truncated at 1 MiB ...")
-		}
-		m.viewer = v
-		m.cursorCol = 0
-		m.message = ""
 		return m, nil
 	}
 
 	fsys := p.fs()
 	filePath := fsys.Join(p.path, e.name)
-
-	f, err := fsys.Open(filePath)
-	if err != nil {
+	if err := m.openViewerFSFile(fsys, p.remotePrefix(), filePath, rw, 0); err != nil {
 		m.message = "view: " + err.Error()
 		if p.isSMB() {
 			m.openErrorPopup("SMB Error", "view: "+err.Error())
 		}
 		return m, nil
+	}
+	return m, nil
+}
+
+// openViewerArchiveEntry loads an archive member read-only into the
+// viewer, optionally scrolling directly to 1-based jumpLine.
+func (m *model) openViewerArchiveEntry(afs *archiveFS, innerPath string, size int64, mode os.FileMode, jumpLine int) error {
+	data, trunc, err := afs.readEntry(innerPath, maxViewBytes)
+	if err != nil {
+		return err
+	}
+	v := &viewer{
+		path:     afs.filePath + ":/" + innerPath,
+		fileMode: mode.Perm(),
+		fileSize: size,
+		rw:       false,
+		trunc:    trunc,
+	}
+	text := strings.ReplaceAll(string(data), "\r\n", "\n")
+	v.lines = strings.Split(text, "\n")
+	if v.trunc {
+		v.lines = append(v.lines, "... truncated at 1 MiB ...")
+	}
+	m.viewer = v
+	m.cursorCol = 0
+	m.message = ""
+	if jumpLine > 1 {
+		m.moveViewer(jumpLine - 1)
+	}
+	return nil
+}
+
+// openViewerFSFile loads up to maxViewBytes of filePath from fsys into
+// the viewer/editor, optionally positioning the cursor at 1-based jumpLine.
+func (m *model) openViewerFSFile(fsys fileSystem, remotePrefix, filePath string, rw bool, jumpLine int) error {
+	if fsys == nil {
+		fsys = hostFS
+	}
+	f, err := fsys.Open(filePath)
+	if err != nil {
+		return err
 	}
 	defer f.Close()
 
@@ -145,13 +168,12 @@ func (m *model) openViewer(rw bool) (tea.Model, tea.Cmd) {
 	// Read at most maxViewBytes+1 so huge files never exhaust memory.
 	data, err := io.ReadAll(io.LimitReader(f, maxViewBytes+1))
 	if err != nil {
-		m.message = "view: " + err.Error()
-		return m, nil
+		return err
 	}
 
 	disp := filePath
-	if pref := p.remotePrefix(); pref != "" {
-		disp = pref + ":" + filePath
+	if remotePrefix != "" {
+		disp = remotePrefix + ":" + filePath
 	}
 	v := &viewer{
 		fs:          fsys,
@@ -174,7 +196,10 @@ func (m *model) openViewer(rw bool) (tea.Model, tea.Cmd) {
 	m.viewer = v
 	m.cursorCol = 0
 	m.message = ""
-	return m, nil
+	if jumpLine > 1 {
+		m.moveViewer(jumpLine - 1)
+	}
+	return nil
 }
 
 // closeViewer drops the viewer state entirely.
