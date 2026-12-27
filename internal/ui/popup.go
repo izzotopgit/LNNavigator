@@ -729,7 +729,6 @@ func (m *model) openAboutPopup() {
 			fmt.Sprintf("%s %s", appinfo.Name, appinfo.DisplayVersion()),
 			"",
 			appinfo.Description,
-			"Inspired by DOS Navigator (1991-1999)",
 			"",
 			appinfo.Copyright,
 			"License: " + appinfo.License,
