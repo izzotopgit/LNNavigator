@@ -39,6 +39,11 @@ An orthodox file manager for the terminal inspired by DOS Navigator
   (`F9 -> Connections -> SSH`), reading `~/.ssh/config` (including `Include`
   and `ProxyJump`), saving bookmarks to `~/.ssh/lnn_config`, with optional OS
   keyring password storage.
+- **FTP/FTPS panels** — Browse, view, edit, search, and copy/move files over
+  FTP, Explicit TLS (FTPS), and Implicit TLS (`F9 -> Connections -> FTP`),
+  supporting anonymous and authenticated logins, passive `EPSV`/`PASV`,
+  `MLSD`/`LIST` parsing, bookmarks in `~/.config/lnn/ftp.json`, and OS keyring
+  credential storage.
 - **LAN browser & SMB2/SMB3 panels** — Passive mDNS/ARP/rDNS local network
   discovery (`F9 -> Connections -> Network -> Browse Local Network`) with
   opt-in `/24` SMB scan (`S`), full read/write SMB2/SMB3 share browsing, and
@@ -111,6 +116,9 @@ internal/ui/archive.go     read-only zip/tar Archive VFS
 internal/ui/vfs.go         fileSystem interface, localFS, and SFTP remoteFS
 internal/ui/sshconfig.go   OpenSSH config parser, key scanner, lnn_config writer
 internal/ui/ssh_ui.go      SSH Quick Connect, host-key & password dialogs
+internal/ui/ftpconfig.go   FTP/FTPS bookmarks & OS keyring credential store
+internal/ui/ftpfs.go       pure-Go FTP/FTPS client & fileSystem VFS
+internal/ui/ftp_ui.go      FTP Quick Connect & Credentials dialogs
 internal/ui/netbrowse.go   passive mDNS/ARP/rDNS & active /24 SMB LAN scanner
 internal/ui/smbconfig.go   SMB bookmarks & OS keyring credential store
 internal/ui/smbfs.go       SMB2/SMB3 session & share VFS

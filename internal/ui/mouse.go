@@ -584,6 +584,10 @@ func (m *model) popupMouse(msg tea.MouseMsg, w, h int) (tea.Model, tea.Cmd) {
 		return m.smbCredsMouse(msg, p, w, h)
 	case popSMBQuickConnect:
 		return m.smbQuickConnectMouse(msg, p, w, h)
+	case popFTPCreds:
+		return m.ftpCredsMouse(msg, p, w, h)
+	case popFTPQuickConnect:
+		return m.ftpQuickConnectMouse(msg, p, w, h)
 	case popFind:
 		return m.findMouse(msg, p, w, h)
 	}
@@ -843,6 +847,82 @@ func (m *model) smbQuickConnectMouse(msg tea.MouseMsg, p *popup, w, h int) (tea.
 		p.sel = btnIdx
 		if btnIdx == 0 {
 			return m.commitSMBQuickConnect(sqc)
+		}
+		m.closePopup()
+		return m, nil
+	}
+	return m, nil
+}
+
+// ftpCredsMouse handles clicks in the FTP Credentials dialog.
+func (m *model) ftpCredsMouse(msg tea.MouseMsg, p *popup, w, h int) (tea.Model, tea.Cmd) {
+	fc := p.fc
+	if fc == nil || msg.Action != tea.MouseActionPress || msg.Button != tea.MouseButtonLeft {
+		return m, nil
+	}
+	_, _, hit := m.buildFTPCredsBoxLayout(p, w)
+	top := max(0, (h-hit.outerH)/2)
+	left := max(0, (w-hit.outerW)/2)
+	inInnerX := msg.X >= left+1 && msg.X < left+hit.outerW-1
+	boxRow := msg.Y - top
+
+	if inInnerX {
+		for _, fr := range hit.formRows {
+			if boxRow == fr.boxRow {
+				fc.focus = fr.focus
+				if fr.focus == fcFocusSave {
+					fc.save = !fc.save
+				}
+				return m, nil
+			}
+		}
+	}
+	if btnIdx := popupButtonHit(p, hit, top, left, msg.X, msg.Y); btnIdx >= 0 {
+		fc.focus = fcFocusButtons
+		p.sel = btnIdx
+		if btnIdx == 0 {
+			return m.commitFTPCreds(fc)
+		}
+		return m.cancelPopup()
+	}
+	return m, nil
+}
+
+// ftpQuickConnectMouse handles clicks in the Quick Connect (FTP) dialog.
+func (m *model) ftpQuickConnectMouse(msg tea.MouseMsg, p *popup, w, h int) (tea.Model, tea.Cmd) {
+	fqc := p.fqc
+	if fqc == nil || msg.Action != tea.MouseActionPress || msg.Button != tea.MouseButtonLeft {
+		return m, nil
+	}
+	_, _, hit := m.buildFTPQuickConnectBoxLayout(p, w)
+	top := max(0, (h-hit.outerH)/2)
+	left := max(0, (w-hit.outerW)/2)
+	inInnerX := msg.X >= left+1 && msg.X < left+hit.outerW-1
+	boxRow := msg.Y - top
+
+	if inInnerX {
+		for _, fr := range hit.formRows {
+			if boxRow == fr.boxRow {
+				fqc.focus = fr.focus
+				switch fr.focus {
+				case fqcFocusTLS:
+					fqc.cycleTLSMode(1)
+				case fqcFocusSkipVerify:
+					fqc.skipVerify = !fqc.skipVerify
+					fqc.errMsg = ""
+				case fqcFocusSave:
+					fqc.save = !fqc.save
+					fqc.errMsg = ""
+				}
+				return m, nil
+			}
+		}
+	}
+	if btnIdx := popupButtonHit(p, hit, top, left, msg.X, msg.Y); btnIdx >= 0 {
+		fqc.focus = fqcFocusButtons
+		p.sel = btnIdx
+		if btnIdx == 0 {
+			return m.commitFTPQuickConnect(fqc)
 		}
 		m.closePopup()
 		return m, nil

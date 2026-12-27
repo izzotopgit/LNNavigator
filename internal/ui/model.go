@@ -55,6 +55,11 @@ type model struct {
 	smbOpenSession smbOpenSessionFunc
 	netDiscover    netDiscoverFunc
 
+	// FTP configuration and dialer (injectable for tests)
+	ftpConfigDir string
+	ftpCreds     smbCredStore
+	ftpDial      ftpDialFunc
+
 	// background file operation / SSH / SMB / LAN scan state
 	busy             bool
 	opLabel          string // "copying", "moving", "deleting", "connecting", "scanning"
@@ -77,6 +82,7 @@ type model struct {
 	hostKeyReply     chan bool             // non-nil while SSH dial is paused on Unknown Host Key dialog
 	passwordReply    chan sshPasswordReply // non-nil while SSH dial is paused on Password dialog
 	smbCredsReply    chan smbCredsReply    // non-nil while SMB dial is paused on SMB Credentials dialog
+	ftpCredsReply    chan ftpCredsReply    // non-nil while FTP dial is paused on FTP Credentials dialog
 
 	// modal popup state (DN-style floating dialogs); nil = none open.
 	pop       *popup
@@ -268,6 +274,17 @@ func (m *model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case smbMountDoneMsg:
 		return m.finishSMBMountShare(msg.share, msg.err)
+
+	case ftpCredsPromptMsg:
+		if m.busy {
+			m.ftpCredsReply = msg.reply
+			m.openFTPCredsPopup(msg.info)
+			return m, nil
+		}
+		return m, nil
+
+	case ftpConnectDoneMsg:
+		return m.finishFTPConnect(msg.ftp, msg.err)
 
 	case shellExecDoneMsg:
 		return m.finishShellExec(msg)
@@ -529,10 +546,12 @@ func (m *model) activateSelected(openFileInViewer bool) (tea.Model, tea.Cmd) {
 	wasDir := p.cursor >= 0 && p.cursor < len(p.entries) && p.entries[p.cursor].isDir
 	if np, err := p.chdir(m.listHeight()); err != nil {
 		m.message = err.Error()
-		if wasDir || p.isSMB() {
+		if wasDir || p.isSMB() || p.isFTP() {
 			title := "Directory Error"
 			if p.isSMB() {
 				title = "SMB Error"
+			} else if p.isFTP() {
+				title = "FTP Error"
 			} else if p.remote != nil {
 				title = "SFTP Error"
 			}
@@ -1219,6 +1238,8 @@ func (m *model) commitMkdir(p *popup) (tea.Model, tea.Cmd) {
 		m.message = "mkdir: " + err.Error()
 		if ap.isSMB() {
 			m.openErrorPopup("SMB Error", "mkdir: "+err.Error())
+		} else if ap.isFTP() {
+			m.openErrorPopup("FTP Error", "mkdir: "+err.Error())
 		}
 	} else {
 		m.message = "created " + name
@@ -1352,6 +1373,8 @@ func (m *model) finishOp(stats opStats, err error) (tea.Model, tea.Cmd) {
 		m.message = "error: " + err.Error()
 		if m.panels[0].isSMB() || m.panels[1].isSMB() {
 			m.openErrorPopup("SMB Error", err.Error())
+		} else if m.panels[0].isFTP() || m.panels[1].isFTP() {
+			m.openErrorPopup("FTP Error", err.Error())
 		}
 	}
 	return m, nil
