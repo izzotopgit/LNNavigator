@@ -65,6 +65,10 @@ func TestBuiltinSpecsCompileCleanly(t *testing.T) {
 				tc.spec.Name, got.PanelBG, got.PanelFG, got.PanelBase,
 				tc.want.PanelBG, tc.want.PanelFG, tc.want.PanelBase)
 		}
+		if got.HeaderSort != tc.want.HeaderSort || got.TitleActive != tc.want.TitleActive {
+			t.Errorf("%s header/title mismatch: got (%q,%q) want (%q,%q)",
+				tc.spec.Name, got.HeaderSort, got.TitleActive, tc.want.HeaderSort, tc.want.TitleActive)
+		}
 		if got.ViewerBG != tc.want.ViewerBG || got.ViewerBase != tc.want.ViewerBase {
 			t.Errorf("%s viewer colors mismatch", tc.spec.Name)
 		}
@@ -108,9 +112,12 @@ func TestPartialCustomThemeInheritsBaseAndHex(t *testing.T) {
 	if th.PanelBG != "\x1b[48;2;30;30;46m" {
 		t.Errorf("PanelBG = %q, want truecolor #1e1e2e", th.PanelBG)
 	}
-	// Border inherits the new hex panel_bg while keeping Classic Blue's bold cyan fg (51).
+	// Border and HeaderSort inherit the new hex panel_bg.
 	if !strings.Contains(th.Border, "48;2;30;30;46") || !strings.Contains(th.Border, "38;5;51") || !strings.Contains(th.Border, "\x1b[1;") {
 		t.Errorf("Border = %q, want bold + #1e1e2e bg + 51 fg", th.Border)
+	}
+	if !strings.Contains(th.HeaderSort, "48;2;30;30;46") {
+		t.Errorf("HeaderSort = %q, want inherited #1e1e2e bg", th.HeaderSort)
 	}
 	// Shorthand string dir_fg sets fg while keeping Classic Blue's bold: true.
 	if th.DirFG != "\x1b[1;38;2;249;226;175m" {

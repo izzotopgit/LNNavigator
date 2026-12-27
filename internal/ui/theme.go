@@ -20,6 +20,7 @@ type Theme struct {
 	Border        string // PanelBG + bold frame border FG
 	Divider       string // PanelBG + inner │/─ divider FG
 	Header        string // PanelBG + column header FG (yellow)
+	HeaderSort    string // PanelBG + active sort column header FG
 	TitleActive   string // inverted badge for active panel path
 	TitleInactive string // plain border title for inactive panel path
 	Cursor        string // active panel cursor bar (black on teal)
@@ -79,7 +80,8 @@ var ThemeClassicGray = Theme{
 	Border:        "\x1b[1;48;5;240;38;5;255m",
 	Divider:       "\x1b[48;5;240;38;5;248m",
 	Header:        "\x1b[1;48;5;240;38;5;226m",
-	TitleActive:   "\x1b[30;48;5;37m",
+	HeaderSort:    "\x1b[1;48;5;240;38;5;87m",
+	TitleActive:   "\x1b[1;48;5;23;38;5;255m",
 	TitleInactive: "\x1b[48;5;240;38;5;252m",
 	Cursor:        "\x1b[30;48;5;37m",
 	CursorTagged:  "\x1b[1;38;5;226;48;5;37m",
@@ -134,7 +136,8 @@ var ThemeClassicBlue = Theme{
 	Border:        "\x1b[1;48;5;19;38;5;51m",
 	Divider:       "\x1b[48;5;19;38;5;45m",
 	Header:        "\x1b[1;48;5;19;38;5;226m",
-	TitleActive:   "\x1b[30;48;5;37m",
+	HeaderSort:    "\x1b[1;48;5;19;38;5;255m",
+	TitleActive:   "\x1b[1;48;5;23;38;5;255m",
 	TitleInactive: "\x1b[48;5;19;38;5;51m",
 	Cursor:        "\x1b[30;48;5;37m",
 	CursorTagged:  "\x1b[1;38;5;226;48;5;37m",
