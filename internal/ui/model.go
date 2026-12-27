@@ -86,6 +86,10 @@ type model struct {
 	viewer    *viewer
 	cursorCol int // cursor column within the viewer's current line
 
+	// bottom command line & foreground shell execution (injectable for tests)
+	cmd       cmdLineState
+	shellExec func(req shellExecRequest) tea.Cmd
+
 	// mouse interaction state (zero-value safe).
 	lastClickTime    time.Time
 	lastClickPanel   int
@@ -251,6 +255,9 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case smbMountDoneMsg:
 		return m.finishSMBMountShare(msg.share, msg.err)
 
+	case shellExecDoneMsg:
+		return m.finishShellExec(msg)
+
 	case tea.MouseMsg:
 		return m.handleMouse(msg)
 
@@ -281,6 +288,10 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, tea.Quit
 			}
 			return m, nil
+		}
+		// Focused bottom command line owns keyboard input until Enter/Esc.
+		if m.cmd.focused {
+			return m.cmdLineKey(msg)
 		}
 		// DN-style quick find: Alt+<char> type-ahead search on the
 		// active panel. Handled before the String() switch so any
@@ -437,6 +448,17 @@ func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 		case "f9":
 			m.openMenu(0)
+			return m, nil
+
+		case "ctrl+o":
+			return m, m.openOutputScreen()
+
+		case ":", "!", "ctrl+e":
+			m.focusCmdLine()
+			return m, nil
+
+		case "alt+enter", "ctrl+j":
+			m.insertFocusedEntryName()
 			return m, nil
 		}
 	}

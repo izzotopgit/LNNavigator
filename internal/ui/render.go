@@ -798,9 +798,13 @@ func (m *model) panelBottomBorder(i, pw int) string {
 }
 
 // statusBarRow renders the command/status row between the panels and
-// the DN F-key bar: active op progress, transient messages, or active
-// path on the left; sort mode and cursor position on the right.
+// the DN F-key bar: interactive command prompt when focused, or active
+// op progress, transient messages, or active path on the left; sort
+// mode and cursor position on the right.
 func (m *model) statusBarRow(w int) string {
+	if m.cmd.focused {
+		return m.renderCmdLineRow(w)
+	}
 	t := m.theme
 	p := m.panels[m.active]
 	var left string

@@ -249,6 +249,7 @@ func (m *model) mainMouse(msg tea.MouseMsg, w, h int) (tea.Model, tea.Cmd) {
 	// Row 0: top menu bar.
 	if msg.Y == 0 {
 		m.lastClickTime = time.Time{}
+		m.cancelCmdLine()
 		if gIdx := menuBarHit(msg.X, w); gIdx >= 0 {
 			m.openMenu(gIdx)
 		}
@@ -258,13 +259,19 @@ func (m *model) mainMouse(msg tea.MouseMsg, w, h int) (tea.Model, tea.Cmd) {
 	// Bottom row: 10-slot DN F-key bar.
 	if msg.Y == h-1 {
 		m.lastClickTime = time.Time{}
+		m.cancelCmdLine()
 		return m.triggerMainKeyBar(keyBarHit(msg.X, w, len(mainKeyBarSlots)))
 	}
 
-	// Status bar row: ignore clicks.
+	// Command / status bar row: left click focuses the bottom prompt.
 	if msg.Y == h-2 {
 		m.lastClickTime = time.Time{}
+		m.focusCmdLine()
 		return m, nil
+	}
+
+	if m.cmd.focused {
+		m.cancelCmdLine()
 	}
 
 	p := m.panels[panelIdx]
