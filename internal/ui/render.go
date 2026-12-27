@@ -432,10 +432,19 @@ func (m *model) panelEntryRow(i, row, pw, lh int) string {
 				display += "/"
 			}
 			cell := fit(display, cw)
+			isTagged := p.isTagged(e.name)
 			if cIdx == p.cursor && i == m.active {
-				b.WriteString(t.Cursor + cell)
+				curStyle := t.Cursor
+				if isTagged {
+					curStyle = t.CursorTagged
+				}
+				b.WriteString(curStyle + cell)
 			} else {
-				b.WriteString(t.PanelBG + colorFG(cell, t.entryFG(e)))
+				fg := t.entryFG(e)
+				if isTagged {
+					fg = t.TaggedFG
+				}
+				b.WriteString(t.PanelBG + colorFG(cell, fg))
 			}
 		}
 		b.WriteString(rightEdge + sgrReset)
@@ -466,7 +475,15 @@ func (m *model) panelEntryRow(i, row, pw, lh int) string {
 
 	e := p.entries[idx]
 	isCursor := idx == p.cursor && i == m.active
+	isTagged := p.isTagged(e.name)
 	fg := t.entryFG(e)
+	if isTagged {
+		fg = t.TaggedFG
+	}
+	curStyle := t.Cursor
+	if isTagged {
+		curStyle = t.CursorTagged
+	}
 
 	if !lay.ok {
 		display := e.name
@@ -478,7 +495,7 @@ func (m *model) panelEntryRow(i, row, pw, lh int) string {
 		}
 		cell := fit(display, iw)
 		if isCursor {
-			return t.Border + boxVert + t.Cursor + cell + rightEdge + sgrReset
+			return t.Border + boxVert + curStyle + cell + rightEdge + sgrReset
 		}
 		return t.Border + boxVert + t.PanelBG + colorFG(cell, fg) + rightEdge + sgrReset
 	}
@@ -508,7 +525,7 @@ func (m *model) panelEntryRow(i, row, pw, lh int) string {
 	}
 
 	if isCursor {
-		return t.Border + boxVert + t.Cursor + strings.Join(cells, boxSingleV) + rightEdge + sgrReset
+		return t.Border + boxVert + curStyle + strings.Join(cells, boxSingleV) + rightEdge + sgrReset
 	}
 
 	div := t.Divider + boxSingleV + t.PanelBG
@@ -729,7 +746,18 @@ func (m *model) panelBottomBorder(i, pw int) string {
 	p := m.panels[i]
 	maxW := pw - 4
 	var summary string
-	if p.netBrowse {
+	summaryStyle := t.FooterBase
+	if selCount, selFiles, selBytes := p.tagStats(); selCount > 0 {
+		summaryStyle = t.Header
+		if selFiles > 0 {
+			summary = fmt.Sprintf(" %d selected, %s ", selCount, humanSize(selBytes))
+		} else {
+			summary = fmt.Sprintf(" %d selected ", selCount)
+		}
+		if runewidth.StringWidth(summary) > maxW {
+			summary = fmt.Sprintf(" %d sel ", selCount)
+		}
+	} else if p.netBrowse {
 		smbN := 0
 		for _, h := range p.netHosts {
 			if h.HasSMB {
@@ -782,7 +810,7 @@ func (m *model) panelBottomBorder(i, pw int) string {
 	rPad := rem - lPad
 	return t.Border +
 		boxBottomLeft + strings.Repeat(boxHoriz, lPad) +
-		t.FooterBase + summary +
+		summaryStyle + summary +
 		t.Border + strings.Repeat(boxHoriz, rPad) + boxBottomRight + sgrReset
 }
 

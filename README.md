@@ -20,9 +20,12 @@ An orthodox file manager for the terminal inspired by DOS Navigator
   back/forward), `Alt+<char>` quick find, and full TUI mouse support (click,
   double-click, scroll wheel, scrollbar drag, menus, dialogs, keybar, and
   viewer/editor).
-- **File operations** — Cancellable Copy (`F5`), Move/Rename (`F6`), Mkdir
-  (`F7`), and Delete (`F8`) with progress bars and per-file overwrite/skip/
-  append/refresh conflict dialogs.
+- **File operations & multi-file tagging** — Tag files and directories with
+  `Insert` (`Ctrl+T` or right-click), select/unselect by wildcard mask (`+`/`-`,
+  semicolon-separated patterns), invert selection (`*`), and run cancellable
+  single or batch Copy (`F5`), Move/Rename (`F6`), Mkdir (`F7`), and Delete
+  (`F8`) with combined progress bars and per-file overwrite/skip/append/refresh
+  conflict dialogs.
 - **Built-in viewer & editor** — Full-screen read-only viewer (`F3`) and text
   editor (`F4`, 1 MiB limit, save prompt on close).
 - **Archive VFS** — Browse `.zip`, `.tar`, `.tar.gz`/`.tgz`, and
@@ -60,6 +63,8 @@ F5                 copy / extract to other panel
 F6                 move to other panel (rename if same dir)
 F7                 make directory
 F8                 delete (danger confirm, default No)
+Insert / Ctrl+T    tag/untag focused item and move down (right-click also tags)
++ / - / *          select by mask / unselect by mask / invert file selection
 F9                 open top pull-down menu (File / Panel / Ops / Connections / Options)
 F10 / q / Esc      quit (Esc cancels a running file op)
 Tab                switch panel

@@ -816,6 +816,244 @@ func removeBetween(ctx context.Context, fsys fileSystem, target string) error {
 	return fsys.Remove(target)
 }
 
+// copyManyBetween copies multiple entries from srcFS into dstDir on
+// dstFS using a single shared copier so overwrite-all/skip-all choices
+// and byte progress span the entire batch.
+func copyManyBetween(ctx context.Context, srcFS fileSystem, srcs []string, dstFS fileSystem, dstDir string, opts copyOpts) (opStats, error) {
+	if len(srcs) == 0 {
+		return opStats{}, nil
+	}
+	if dstDirInfo, err := dstFS.Stat(dstDir); err == nil && !dstDirInfo.IsDir() {
+		return opStats{}, fmt.Errorf("destination %q is not a directory", dstFS.Base(dstDir))
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return opStats{}, err
+	}
+
+	sameFS := srcFS.ID() == dstFS.ID()
+	infos := make([]os.FileInfo, len(srcs))
+	dsts := make([]string, len(srcs))
+	var total int64
+	for i, src := range srcs {
+		if err := ctx.Err(); err != nil {
+			return opStats{}, err
+		}
+		info, err := srcFS.Lstat(src)
+		if err != nil {
+			return opStats{}, err
+		}
+		dst := dstFS.Join(dstDir, srcFS.Base(src))
+		if sameFS && info.IsDir() && srcFS.IsSubpath(src, dst) {
+			return opStats{}, fmt.Errorf("cannot copy directory into itself: %s", srcFS.Base(src))
+		}
+		if dstInfo, dstErr := dstFS.Lstat(dst); dstErr == nil {
+			if sameFS && srcFS.SameFile(src, dst, info, dstInfo) {
+				return opStats{}, fmt.Errorf("source and destination are the same: %s", srcFS.Base(src))
+			}
+			if info.IsDir() && !dstInfo.IsDir() {
+				return opStats{}, fmt.Errorf("cannot overwrite non-directory %q with directory", dstFS.Base(dst))
+			}
+			if !info.IsDir() && dstInfo.IsDir() {
+				return opStats{}, fmt.Errorf("cannot overwrite directory %q with file", dstFS.Base(dst))
+			}
+		} else if !errors.Is(dstErr, os.ErrNotExist) {
+			return opStats{}, dstErr
+		}
+		infos[i] = info
+		dsts[i] = dst
+		if info.Mode()&os.ModeSymlink == 0 {
+			if info.IsDir() {
+				total += totalSizeFS(ctx, srcFS, src)
+			} else {
+				total += info.Size()
+			}
+		}
+	}
+
+	if err := dstFS.MkdirAll(dstDir, 0o755); err != nil {
+		return opStats{}, err
+	}
+
+	c := &copier{
+		srcFS:      srcFS,
+		dstFS:      dstFS,
+		mode:       opts.mode,
+		rep:        opts.rep,
+		onConflict: opts.onConflict,
+		total:      total,
+	}
+	for i, src := range srcs {
+		if err := ctx.Err(); err != nil {
+			return c.stats, err
+		}
+		info := infos[i]
+		dst := dsts[i]
+		base := srcFS.Base(src)
+		if info.Mode()&os.ModeSymlink != 0 {
+			if err := c.copySymlink(ctx, src, dst, base, info); err != nil {
+				return c.stats, err
+			}
+			continue
+		}
+		if !info.IsDir() {
+			if err := c.copyFile(ctx, src, dst, base, info); err != nil {
+				return c.stats, err
+			}
+			continue
+		}
+		if err := c.copyDir(ctx, src, dst, base); err != nil {
+			return c.stats, err
+		}
+	}
+	return c.stats, nil
+}
+
+// moveManyBetween moves multiple entries from srcFS into dstDir on
+// dstFS using a single shared copier so overwrite-all/skip-all choices,
+// skipped-source preservation, and progress span the entire batch.
+func moveManyBetween(ctx context.Context, srcFS fileSystem, srcs []string, dstFS fileSystem, dstDir string, opts copyOpts) (opStats, error) {
+	if len(srcs) == 0 {
+		return opStats{}, nil
+	}
+	if dstDirInfo, err := dstFS.Stat(dstDir); err == nil && !dstDirInfo.IsDir() {
+		return opStats{}, fmt.Errorf("destination %q is not a directory", dstFS.Base(dstDir))
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return opStats{}, err
+	}
+
+	sameFS := srcFS.ID() == dstFS.ID()
+	infos := make([]os.FileInfo, len(srcs))
+	dsts := make([]string, len(srcs))
+	itemSizes := make([]int64, len(srcs))
+	var total int64
+	for i, src := range srcs {
+		if err := ctx.Err(); err != nil {
+			return opStats{}, err
+		}
+		info, err := srcFS.Lstat(src)
+		if err != nil {
+			return opStats{}, err
+		}
+		dst := dstFS.Join(dstDir, srcFS.Base(src))
+		if sameFS && info.IsDir() && srcFS.IsSubpath(src, dst) {
+			return opStats{}, fmt.Errorf("cannot move directory into itself: %s", srcFS.Base(src))
+		}
+		if dstInfo, dstErr := dstFS.Lstat(dst); dstErr == nil {
+			if sameFS && srcFS.SameFile(src, dst, info, dstInfo) {
+				return opStats{}, fmt.Errorf("source and destination are the same: %s", srcFS.Base(src))
+			}
+			if info.IsDir() && !dstInfo.IsDir() {
+				return opStats{}, fmt.Errorf("cannot overwrite non-directory %q with directory", dstFS.Base(dst))
+			}
+			if !info.IsDir() && dstInfo.IsDir() {
+				return opStats{}, fmt.Errorf("cannot overwrite directory %q with file", dstFS.Base(dst))
+			}
+		} else if !errors.Is(dstErr, os.ErrNotExist) {
+			return opStats{}, dstErr
+		}
+		infos[i] = info
+		dsts[i] = dst
+		if info.Mode()&os.ModeSymlink == 0 {
+			if info.IsDir() {
+				itemSizes[i] = totalSizeFS(ctx, srcFS, src)
+			} else {
+				itemSizes[i] = info.Size()
+			}
+			total += itemSizes[i]
+		}
+	}
+
+	if err := dstFS.MkdirAll(dstDir, 0o755); err != nil {
+		return opStats{}, err
+	}
+
+	c := &copier{
+		srcFS:      srcFS,
+		dstFS:      dstFS,
+		mode:       opts.mode,
+		rep:        opts.rep,
+		onConflict: opts.onConflict,
+		total:      total,
+	}
+	for i, src := range srcs {
+		if err := ctx.Err(); err != nil {
+			return c.stats, err
+		}
+		info := infos[i]
+		dst := dsts[i]
+		base := srcFS.Base(src)
+		dstInfo, dstErr := dstFS.Lstat(dst)
+		if errors.Is(dstErr, os.ErrNotExist) {
+			if sameFS {
+				if err := srcFS.Rename(src, dst); err == nil {
+					c.stats.copied++
+					if err := c.report(itemSizes[i]); err != nil {
+						return c.stats, err
+					}
+					continue
+				} else if !errors.Is(err, syscall.EXDEV) {
+					return c.stats, err
+				}
+			}
+			if info.Mode()&os.ModeSymlink != 0 {
+				if err := c.copySymlink(ctx, src, dst, base, info); err != nil {
+					return c.stats, err
+				}
+			} else if !info.IsDir() {
+				if err := c.copyFile(ctx, src, dst, base, info); err != nil {
+					return c.stats, err
+				}
+			} else {
+				if err := c.copyDir(ctx, src, dst, base); err != nil {
+					return c.stats, err
+				}
+			}
+			if err := removeBetween(ctx, srcFS, src); err != nil {
+				return c.stats, err
+			}
+			continue
+		} else if dstErr != nil {
+			return c.stats, dstErr
+		}
+
+		if info.Mode()&os.ModeSymlink != 0 {
+			if _, err := c.moveSymlink(ctx, src, dst, base, info, dstInfo); err != nil {
+				return c.stats, err
+			}
+			continue
+		}
+		if !info.IsDir() {
+			if _, err := c.moveFile(ctx, src, dst, base, info, dstInfo); err != nil {
+				return c.stats, err
+			}
+			continue
+		}
+		if _, err := c.moveDir(ctx, src, dst, base); err != nil {
+			return c.stats, err
+		}
+	}
+	return c.stats, nil
+}
+
+// removeManyBetween deletes multiple targets on fsys, reporting item
+// progress via rep and honoring ctx cancellation on every entry.
+func removeManyBetween(ctx context.Context, fsys fileSystem, targets []string, rep reporter) error {
+	total := int64(len(targets))
+	for i, target := range targets {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := removeBetween(ctx, fsys, target); err != nil {
+			return err
+		}
+		if rep != nil {
+			if err := rep(int64(i+1), total); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // totalSizeFS sums the sizes of all regular files under root on fsys.
 // Individual read errors are skipped, not fatal.
 func totalSizeFS(ctx context.Context, fsys fileSystem, root string) int64 {

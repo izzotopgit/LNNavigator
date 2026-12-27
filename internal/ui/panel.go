@@ -60,14 +60,16 @@ type panel struct {
 	findCh      rune       // DN-style quick find: last typed character (0 = inactive)
 	history     []panelLoc // visited locations; history[histIdx] is current
 	histIdx     int
-	extW        int   // widest extension in listing (floor minExtW), scaled responsively in layout()
-	sizeW       int   // adaptive Size-column width, measured in reload()
-	viewMode    int   // index into viewModeNames: detailed (default), detailed+ext, brief (3-col)
-	showAttr    bool  // show POSIX Attr column when panel width allows (default true, toggle via "a")
-	totalFiles  int   // real file count (excludes ".." and error rows)
-	totalDirs   int   // real subdir count (excludes "..")
-	totalBytes  int64 // sum of file sizes in this directory
-	lastErr     error // last ReadDir error during reloadSelect, if any
+	extW        int             // widest extension in listing (floor minExtW), scaled responsively in layout()
+	sizeW       int             // adaptive Size-column width, measured in reload()
+	viewMode    int             // index into viewModeNames: detailed (default), detailed+ext, brief (3-col)
+	showAttr    bool            // show POSIX Attr column when panel width allows (default true, toggle via "a")
+	totalFiles  int             // real file count (excludes ".." and error rows)
+	totalDirs   int             // real subdir count (excludes "..")
+	totalBytes  int64           // sum of file sizes in this directory
+	tagged      map[string]bool // tagged entry names in the current listing (never "..")
+	taggedLoc   string          // displayPath() where tagged names belong
+	lastErr     error           // last ReadDir error during reloadSelect, if any
 }
 
 // inArchive reports whether the panel is currently browsing inside an archive.
@@ -257,6 +259,7 @@ func (p *panel) reloadSelect(targetName string, keepIdx bool) {
 			})
 			p.totalDirs++
 		}
+		p.syncTags()
 		p.measureColumns()
 		p.restoreCursor(targetName, keepIdx, prevCursor, prevOffset)
 		return
@@ -274,6 +277,7 @@ func (p *panel) reloadSelect(targetName string, keepIdx bool) {
 			})
 			p.totalDirs++
 		}
+		p.syncTags()
 		p.measureColumns()
 		p.restoreCursor(targetName, keepIdx, prevCursor, prevOffset)
 		return
@@ -429,8 +433,236 @@ func (p *panel) reloadSelect(targetName string, keepIdx bool) {
 		}
 	}
 	sortEntries(p.entries, p.sortMode)
+	p.syncTags()
 	p.measureColumns()
 	p.restoreCursor(targetName, keepIdx, prevCursor, prevOffset)
+}
+
+// canTag reports whether the current panel listing supports multi-file tagging.
+// Works on local, SFTP, mounted SMB shares, and inside archives (for batch extract).
+func (p *panel) canTag() bool {
+	return !p.isVirtualBrowser()
+}
+
+// isTaggable reports whether e can be tagged as a batch operation target.
+func (p *panel) isTaggable(e entry) bool {
+	return !e.isParent && !e.isShare && e.netHost == nil && !strings.HasPrefix(e.name, "error: ")
+}
+
+// isTagged reports whether the named entry is currently tagged.
+func (p *panel) isTagged(name string) bool {
+	return len(p.tagged) > 0 && p.tagged[name]
+}
+
+// clearTags removes all tags on the panel.
+func (p *panel) clearTags() {
+	p.tagged = nil
+}
+
+// syncTags drops tags when the panel moves to a different location and
+// prunes any tagged names that no longer exist in the current listing.
+func (p *panel) syncTags() {
+	loc := p.displayPath()
+	if !p.canTag() || p.taggedLoc != loc {
+		p.tagged = nil
+		p.taggedLoc = loc
+		return
+	}
+	if len(p.tagged) == 0 {
+		return
+	}
+	present := make(map[string]struct{}, len(p.entries))
+	for _, e := range p.entries {
+		if p.isTaggable(e) {
+			present[e.name] = struct{}{}
+		}
+	}
+	for name := range p.tagged {
+		if _, ok := present[name]; !ok {
+			delete(p.tagged, name)
+		}
+	}
+	if len(p.tagged) == 0 {
+		p.tagged = nil
+	}
+}
+
+// toggleTagAt flips the tag state of entry idx without moving the cursor.
+func (p *panel) toggleTagAt(idx int) bool {
+	if !p.canTag() || idx < 0 || idx >= len(p.entries) {
+		return false
+	}
+	e := p.entries[idx]
+	if !p.isTaggable(e) {
+		return false
+	}
+	p.taggedLoc = p.displayPath()
+	if p.tagged[e.name] {
+		delete(p.tagged, e.name)
+		if len(p.tagged) == 0 {
+			p.tagged = nil
+		}
+	} else {
+		if p.tagged == nil {
+			p.tagged = make(map[string]bool)
+		}
+		p.tagged[e.name] = true
+	}
+	return true
+}
+
+// toggleTagAtCursor toggles the focused entry's tag and advances the
+// cursor by one row (classic DN/NC/MC Insert behavior).
+func (p *panel) toggleTagAtCursor(height int) bool {
+	if !p.canTag() || len(p.entries) == 0 {
+		return false
+	}
+	toggled := p.toggleTagAt(p.cursor)
+	p.move(1, height)
+	return toggled
+}
+
+// taggedEntries returns all currently tagged entries in panel display order.
+func (p *panel) taggedEntries() []entry {
+	if len(p.tagged) == 0 {
+		return nil
+	}
+	out := make([]entry, 0, len(p.tagged))
+	for _, e := range p.entries {
+		if p.isTaggable(e) && p.tagged[e.name] {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// tagStats returns the number of tagged entries, how many of those are
+// files (non-directories), and the combined byte size of tagged files.
+func (p *panel) tagStats() (count, files int, totalBytes int64) {
+	if len(p.tagged) == 0 {
+		return 0, 0, 0
+	}
+	for _, e := range p.entries {
+		if p.isTaggable(e) && p.tagged[e.name] {
+			count++
+			if !e.isDir {
+				files++
+				totalBytes += e.size
+			}
+		}
+	}
+	return count, files, totalBytes
+}
+
+// parseMaskPatterns splits a DN mask expression on ';' into validated
+// glob patterns. A trailing '/' marks a pattern as explicitly matching
+// directories as well.
+type maskPattern struct {
+	glob     string
+	matchDir bool
+}
+
+func parseMaskPatterns(raw string) ([]maskPattern, error) {
+	parts := strings.Split(raw, ";")
+	out := make([]maskPattern, 0, len(parts))
+	for _, part := range parts {
+		pat := strings.TrimSpace(part)
+		if pat == "" {
+			continue
+		}
+		matchDir := strings.HasSuffix(pat, "/")
+		if matchDir {
+			pat = strings.TrimRight(pat, "/")
+			if pat == "" {
+				continue
+			}
+		}
+		if _, err := path.Match(pat, ""); err != nil {
+			return nil, fmt.Errorf("invalid mask %q: %w", pat, err)
+		}
+		out = append(out, maskPattern{glob: pat, matchDir: matchDir})
+	}
+	if len(out) == 0 {
+		return nil, errors.New("mask is empty")
+	}
+	return out, nil
+}
+
+// selectByMask tags (selectMode=true) or untags (selectMode=false)
+// entries matching one or more semicolon-separated glob patterns.
+// Selecting defaults to files only unless includeDirs is true or a
+// pattern ends with '/'; unselecting matches tagged files and dirs alike.
+func (p *panel) selectByMask(mask string, selectMode, includeDirs bool) (int, error) {
+	if !p.canTag() {
+		return 0, errors.New("cannot tag items here")
+	}
+	patterns, err := parseMaskPatterns(mask)
+	if err != nil {
+		return 0, err
+	}
+	p.taggedLoc = p.displayPath()
+	matched := 0
+	for _, e := range p.entries {
+		if !p.isTaggable(e) {
+			continue
+		}
+		if !selectMode && !p.tagged[e.name] {
+			continue
+		}
+		hit := false
+		for _, mp := range patterns {
+			if selectMode && e.isDir && !includeDirs && !mp.matchDir {
+				continue
+			}
+			ok, _ := path.Match(mp.glob, e.name)
+			if ok {
+				hit = true
+				break
+			}
+		}
+		if !hit {
+			continue
+		}
+		matched++
+		if selectMode {
+			if p.tagged == nil {
+				p.tagged = make(map[string]bool)
+			}
+			p.tagged[e.name] = true
+		} else {
+			delete(p.tagged, e.name)
+		}
+	}
+	if len(p.tagged) == 0 {
+		p.tagged = nil
+	}
+	return matched, nil
+}
+
+// invertSelection flips tag state on all regular files in the panel
+// (leaving ".." and directories untouched, matching DN/MC behavior).
+func (p *panel) invertSelection() int {
+	if !p.canTag() {
+		return 0
+	}
+	p.taggedLoc = p.displayPath()
+	for _, e := range p.entries {
+		if !p.isTaggable(e) || e.isDir {
+			continue
+		}
+		if p.tagged[e.name] {
+			delete(p.tagged, e.name)
+		} else {
+			if p.tagged == nil {
+				p.tagged = make(map[string]bool)
+			}
+			p.tagged[e.name] = true
+		}
+	}
+	if len(p.tagged) == 0 {
+		p.tagged = nil
+	}
+	return len(p.tagged)
 }
 
 func (p *panel) restoreCursor(targetName string, keepIdx bool, prevCursor, prevOffset int) {

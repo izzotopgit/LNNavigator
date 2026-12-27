@@ -23,6 +23,7 @@ type Theme struct {
 	TitleActive   string // inverted badge for active panel path
 	TitleInactive string // plain border title for inactive panel path
 	Cursor        string // active panel cursor bar (black on teal)
+	CursorTagged  string // active panel cursor bar on a tagged entry (bright yellow on teal)
 	FooterBase    string // PanelBG + panel footer text FG
 	ScrollTrack   string // PanelBG + scrollbar track FG
 	ScrollThumb   string // PanelBG + scrollbar thumb FG
@@ -34,6 +35,7 @@ type Theme struct {
 	HiddenFG  string
 	SymlinkFG string
 	PlainFG   string
+	TaggedFG  string // tagged entry foreground (classic DN bright yellow)
 
 	// Top menu bar, status bar, bottom DN F-key bar
 	MenuBase  string // light gray bg + black text
@@ -78,6 +80,7 @@ var ThemeClassicGray = Theme{
 	TitleActive:   "\x1b[30;48;5;37m",
 	TitleInactive: "\x1b[48;5;240;38;5;252m",
 	Cursor:        "\x1b[30;48;5;37m",
+	CursorTagged:  "\x1b[1;38;5;226;48;5;37m",
 	FooterBase:    "\x1b[48;5;240;38;5;253m",
 	ScrollTrack:   "\x1b[48;5;240;38;5;245m",
 	ScrollThumb:   "\x1b[1;48;5;240;38;5;255m",
@@ -88,6 +91,7 @@ var ThemeClassicGray = Theme{
 	HiddenFG:  "\x1b[38;5;43m",
 	SymlinkFG: "\x1b[1;38;5;51m",
 	PlainFG:   "\x1b[38;5;250m",
+	TaggedFG:  "\x1b[1;38;5;226m",
 
 	MenuBase:  "\x1b[30;48;5;250m",
 	MenuKey:   "\x1b[1;38;5;124;48;5;250m",
@@ -129,6 +133,7 @@ var ThemeClassicBlue = Theme{
 	TitleActive:   "\x1b[30;48;5;37m",
 	TitleInactive: "\x1b[48;5;19;38;5;51m",
 	Cursor:        "\x1b[30;48;5;37m",
+	CursorTagged:  "\x1b[1;38;5;226;48;5;37m",
 	FooterBase:    "\x1b[48;5;19;38;5;159m",
 	ScrollTrack:   "\x1b[48;5;19;38;5;39m",
 	ScrollThumb:   "\x1b[1;48;5;19;38;5;255m",
@@ -139,6 +144,7 @@ var ThemeClassicBlue = Theme{
 	HiddenFG:  "\x1b[38;5;37m",
 	SymlinkFG: "\x1b[1;38;5;51m",
 	PlainFG:   "\x1b[38;5;159m",
+	TaggedFG:  "\x1b[1;38;5;226m",
 
 	MenuBase:  "\x1b[30;48;5;250m",
 	MenuKey:   "\x1b[1;38;5;124;48;5;250m",

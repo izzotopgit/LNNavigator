@@ -76,6 +76,7 @@ type themeColors struct {
 	TitleActive   colorStyle `json:"title_active,omitempty"`
 	TitleInactive colorStyle `json:"title_inactive,omitempty"`
 	Cursor        colorStyle `json:"cursor,omitempty"`
+	CursorTagged  colorStyle `json:"cursor_tagged,omitempty"`
 	Footer        colorStyle `json:"footer,omitempty"`
 	ScrollTrack   colorStyle `json:"scroll_track,omitempty"`
 	ScrollThumb   colorStyle `json:"scroll_thumb,omitempty"`
@@ -86,6 +87,7 @@ type themeColors struct {
 	HiddenFG  colorStyle `json:"hidden_fg,omitempty"`
 	SymlinkFG colorStyle `json:"symlink_fg,omitempty"`
 	PlainFG   colorStyle `json:"plain_fg,omitempty"`
+	TaggedFG  colorStyle `json:"tagged_fg,omitempty"`
 
 	MenuBase  colorStyle `json:"menu_base,omitempty"`
 	MenuKey   colorStyle `json:"menu_key,omitempty"`
@@ -139,6 +141,7 @@ var (
 			TitleActive:   colorStyle{FG: "black", BG: "37"},
 			TitleInactive: colorStyle{FG: "252"},
 			Cursor:        colorStyle{FG: "black", BG: "37"},
+			CursorTagged:  colorStyle{FG: "226", BG: "37", Bold: boolPtr(true)},
 			Footer:        colorStyle{FG: "253"},
 			ScrollTrack:   colorStyle{FG: "245"},
 			ScrollThumb:   colorStyle{FG: "255", Bold: boolPtr(true)},
@@ -149,6 +152,7 @@ var (
 			HiddenFG:  colorStyle{FG: "43"},
 			SymlinkFG: colorStyle{FG: "51", Bold: boolPtr(true)},
 			PlainFG:   colorStyle{FG: "250"},
+			TaggedFG:  colorStyle{FG: "226", Bold: boolPtr(true)},
 
 			MenuBase:  colorStyle{FG: "black", BG: "250"},
 			MenuKey:   colorStyle{FG: "124", BG: "250", Bold: boolPtr(true)},
@@ -187,6 +191,7 @@ var (
 			TitleActive:   colorStyle{FG: "black", BG: "37"},
 			TitleInactive: colorStyle{FG: "51"},
 			Cursor:        colorStyle{FG: "black", BG: "37"},
+			CursorTagged:  colorStyle{FG: "226", BG: "37", Bold: boolPtr(true)},
 			Footer:        colorStyle{FG: "159"},
 			ScrollTrack:   colorStyle{FG: "39"},
 			ScrollThumb:   colorStyle{FG: "255", Bold: boolPtr(true)},
@@ -197,6 +202,7 @@ var (
 			HiddenFG:  colorStyle{FG: "37"},
 			SymlinkFG: colorStyle{FG: "51", Bold: boolPtr(true)},
 			PlainFG:   colorStyle{FG: "159"},
+			TaggedFG:  colorStyle{FG: "226", Bold: boolPtr(true)},
 
 			MenuBase:  colorStyle{FG: "black", BG: "250"},
 			MenuKey:   colorStyle{FG: "124", BG: "250", Bold: boolPtr(true)},
@@ -341,6 +347,7 @@ func mergeThemeColors(base, over themeColors) themeColors {
 	out.TitleActive = mergeStyle(out.TitleActive, over.TitleActive)
 	out.TitleInactive = mergeStyle(out.TitleInactive, over.TitleInactive)
 	out.Cursor = mergeStyle(out.Cursor, over.Cursor)
+	out.CursorTagged = mergeStyle(out.CursorTagged, over.CursorTagged)
 	out.Footer = mergeStyle(out.Footer, over.Footer)
 	out.ScrollTrack = mergeStyle(out.ScrollTrack, over.ScrollTrack)
 	out.ScrollThumb = mergeStyle(out.ScrollThumb, over.ScrollThumb)
@@ -351,6 +358,7 @@ func mergeThemeColors(base, over themeColors) themeColors {
 	out.HiddenFG = mergeStyle(out.HiddenFG, over.HiddenFG)
 	out.SymlinkFG = mergeStyle(out.SymlinkFG, over.SymlinkFG)
 	out.PlainFG = mergeStyle(out.PlainFG, over.PlainFG)
+	out.TaggedFG = mergeStyle(out.TaggedFG, over.TaggedFG)
 
 	out.MenuBase = mergeStyle(out.MenuBase, over.MenuBase)
 	out.MenuKey = mergeStyle(out.MenuKey, over.MenuKey)
@@ -440,6 +448,7 @@ func compileThemeFile(spec themeFile) (Theme, themeFile, error) {
 		{&t.TitleActive, "title_active", merged.TitleActive, "", false, false},
 		{&t.TitleInactive, "title_inactive", merged.TitleInactive, merged.PanelBG, false, false},
 		{&t.Cursor, "cursor", merged.Cursor, "", false, false},
+		{&t.CursorTagged, "cursor_tagged", merged.CursorTagged, "", false, false},
 		{&t.FooterBase, "footer", merged.Footer, merged.PanelBG, false, false},
 		{&t.ScrollTrack, "scroll_track", merged.ScrollTrack, merged.PanelBG, false, false},
 		{&t.ScrollThumb, "scroll_thumb", merged.ScrollThumb, merged.PanelBG, false, false},
@@ -450,6 +459,7 @@ func compileThemeFile(spec themeFile) (Theme, themeFile, error) {
 		{&t.HiddenFG, "hidden_fg", merged.HiddenFG, "", true, false},
 		{&t.SymlinkFG, "symlink_fg", merged.SymlinkFG, "", true, false},
 		{&t.PlainFG, "plain_fg", merged.PlainFG, "", true, false},
+		{&t.TaggedFG, "tagged_fg", merged.TaggedFG, "", true, false},
 
 		{&t.MenuBase, "menu_base", merged.MenuBase, "", false, false},
 		{&t.MenuKey, "menu_key", merged.MenuKey, "", false, false},

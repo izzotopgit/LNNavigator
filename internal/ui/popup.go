@@ -70,37 +70,44 @@ const conflictBtnRowBreak = 4 // Row 1: Overwrite/All/Skip/Skip all; Row 2: Appe
 // popup is open. Popups are composited as centered Turbo Vision / DN
 // bordered boxes with drop shadows over the live panel screen.
 type popup struct {
-	kind        int
-	title       string
-	body        []string              // message or info lines above input/buttons
-	buttons     []string              // popButtons/popInfo/popCopyMove: button labels; sel indexes them
-	btnHotkeys  []rune                // optional per-button lowercase hotkey runes (0 = first rune)
-	btnRowBreak int                   // if >0, splits buttons onto a second row starting at this index
-	sel         int                   // selected button
-	buf         []rune                // input buffer (popInput, popCopyMove)
-	focus       int                   // active control in popCopyMove (focusInput/focusRadio/focusButtons)
-	radio       int                   // selected overwriteMode in popCopyMove
-	alignLeft   bool                  // left-align body lines (help, file-exists comparison)
-	danger      bool                  // true = DN red warning box (F8 delete)
-	canSave     bool                  // popPassword: show optional OS keyring save checkbox
-	saveChecked bool                  // popPassword: user opted in to save password to OS keyring
-	focusSave   bool                  // popPassword: focus is on the save checkbox
-	qc          *quickConnectState    // state for popQuickConnect
-	sc          *smbCredsState        // state for popSMBCreds
-	sqc         *smbQuickConnectState // state for popSMBQuickConnect
+	kind          int
+	title         string
+	body          []string              // message or info lines above input/buttons
+	buttons       []string              // popButtons/popInfo/popCopyMove: button labels; sel indexes them
+	btnHotkeys    []rune                // optional per-button lowercase hotkey runes (0 = first rune)
+	btnRowBreak   int                   // if >0, splits buttons onto a second row starting at this index
+	sel           int                   // selected button
+	buf           []rune                // input buffer (popInput, popCopyMove)
+	replaceOnType bool                  // popInput: first typed rune replaces prefilled buf
+	checkLabel    string                // popInput: optional checkbox label below input field
+	focus         int                   // active control in popCopyMove (focusInput/focusRadio/focusButtons)
+	radio         int                   // selected overwriteMode in popCopyMove
+	alignLeft     bool                  // left-align body lines (help, file-exists comparison)
+	danger        bool                  // true = DN red warning box (F8 delete)
+	canSave       bool                  // popPassword: show optional OS keyring save checkbox
+	saveChecked   bool                  // popPassword: user opted in to save password to OS keyring
+	focusSave     bool                  // popPassword: focus is on the save checkbox
+	qc            *quickConnectState    // state for popQuickConnect
+	sc            *smbCredsState        // state for popSMBCreds
+	sqc           *smbQuickConnectState // state for popSMBQuickConnect
 }
 
 // pendingOp describes the file or connection operation a popup confirms.
 type pendingOp struct {
-	kind      string     // "copy" | "move" | "extract" | "delete" | "mkdir" | "conflict" | "quickconnect" | "sshhostkey" | "sshpassword"
-	srcFS     fileSystem // source filesystem (copy/move/delete)
-	dstFS     fileSystem // destination filesystem (copy/move/extract)
-	src       string     // source path (copy/move/delete)
-	srcDir    string     // base directory for resolving relative destinations
-	dstDir    string     // opposite panel dir (for cross-FS relative destinations)
-	name      string     // entry name, for messages
-	archive   *archiveFS // source archive for "extract"
-	archInner string     // normalized inner path inside archive for "extract"
+	kind       string     // "copy" | "move" | "extract" | "delete" | "mkdir" | "maskselect" | "conflict" | "quickconnect" | "sshhostkey" | "sshpassword"
+	srcFS      fileSystem // source filesystem (copy/move/delete)
+	dstFS      fileSystem // destination filesystem (copy/move/extract)
+	src        string     // single source path (copy/move/delete)
+	srcs       []string   // batch source paths (copy/move/delete)
+	srcDir     string     // base directory for resolving relative destinations
+	dstDir     string     // opposite panel dir (for cross-FS relative destinations)
+	name       string     // entry name or batch summary, for messages
+	archive    *archiveFS // source archive for "extract"
+	archInner  string     // normalized inner path inside archive for single "extract"
+	archInners []string   // normalized inner paths inside archive for batch "extract"
+	batch      bool       // true when operating on multiple tagged items
+	clearTags  bool       // clear active panel tags on successful copy/extract
+	selectMode bool       // maskselect: true = select (+), false = unselect (-)
 }
 
 // buttonHotkey returns the lowercase hotkey rune for button i.
@@ -141,10 +148,12 @@ func (m *model) popupKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 	switch p.kind {
 	case popInput, popPassword:
-		if p.kind == popPassword && p.canSave {
+		hasCheckbox := (p.kind == popPassword && p.canSave) || (p.kind == popInput && p.checkLabel != "")
+		if hasCheckbox {
 			switch s {
 			case "tab", "shift+tab", "up", "down":
 				p.focusSave = !p.focusSave
+				p.replaceOnType = false
 				return m, nil
 			}
 			if p.focusSave {
@@ -160,14 +169,23 @@ func (m *model) popupKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		switch msg.Type {
 		case tea.KeyRunes:
+			if p.replaceOnType {
+				p.buf = nil
+				p.replaceOnType = false
+			}
 			for _, r := range msg.Runes {
 				if r >= 0x20 {
 					p.buf = append(p.buf, r)
 				}
 			}
 		case tea.KeySpace:
+			if p.replaceOnType {
+				p.buf = nil
+				p.replaceOnType = false
+			}
 			p.buf = append(p.buf, ' ')
 		case tea.KeyBackspace:
+			p.replaceOnType = false
 			if len(p.buf) > 0 {
 				p.buf = p.buf[:len(p.buf)-1]
 			}
@@ -383,10 +401,15 @@ func (m *model) commitPopup() (tea.Model, tea.Cmd) {
 	switch pend.kind {
 	case "mkdir":
 		return m.commitMkdir(p)
+	case "maskselect":
+		return m.commitMaskSelect(p, pend.selectMode)
 	case "exporttheme":
 		return m.commitExportTheme(p)
 	case "delete":
 		if p.sel == 0 {
+			if len(pend.srcs) > 1 {
+				return m.startDeleteManyOp(pend.srcFS, pend.srcs)
+			}
 			return m.startDeleteOp(pend.srcFS, pend.src)
 		}
 		m.message = ""
@@ -456,6 +479,42 @@ func (m *model) openCopyMoveDialog(kind, src, srcDir, name, prefill, dstLabel st
 		sel:        0,
 	}
 	m.pending = pendingOp{kind: kind, src: src, srcDir: srcDir, name: name}
+}
+
+// openCopyMoveBatchDialog opens DN's Copy, Extract, or Move dialog for
+// multiple tagged items targeting a destination directory.
+func (m *model) openCopyMoveBatchDialog(kind string, count int, srcDir, prefill, dstLabel string) {
+	title := "Copy"
+	verb := "Copy"
+	switch kind {
+	case "move":
+		title = "Move"
+		verb = "Move"
+	case "extract":
+		title = "Extract"
+		verb = "Extract"
+	}
+	prompt := fmt.Sprintf("%s %d selected items to:", verb, count)
+	if dstLabel != "" {
+		prompt = fmt.Sprintf("%s %d selected items to (%s):", verb, count, dstLabel)
+	}
+	m.pop = &popup{
+		kind:       popCopyMove,
+		title:      title,
+		body:       []string{prompt},
+		buf:        []rune(prefill),
+		focus:      focusInput,
+		radio:      int(owAsk),
+		buttons:    []string{"OK", "Cancel"},
+		btnHotkeys: []rune{'o', 'c'},
+		sel:        0,
+	}
+	m.pending = pendingOp{
+		kind:   kind,
+		srcDir: srcDir,
+		name:   fmt.Sprintf("%d items", count),
+		batch:  true,
+	}
 }
 
 // openConflictPopup opens DN's File Exists dialog comparing New (source)
@@ -647,8 +706,9 @@ func (m *model) openHelpPopup() {
 			"F3 / F4        View / Edit file",
 			"F5 / F6        Copy / Move or Rename (with overwrite options)",
 			"F7 / F8        Make dir / Delete",
+			"Ins / Ctrl+T   Tag item          +/-/* Mask select/invert",
 			"F10, q, Esc    Quit (Esc cancels running op)",
-			"Mouse          Click/DblClick, Wheel, Header sort, Menu/F-bar",
+			"Mouse          Click/DblClick, RClick tag, Wheel, Menu/F-bar",
 		},
 		buttons: []string{"OK"},
 		sel:     0,
@@ -850,6 +910,15 @@ func (m *model) buildDialogPopupLayout(p *popup, maxScreenW int) ([]string, int,
 			innerW = hw
 		}
 	}
+	if p.kind == popInput && p.checkLabel != "" {
+		cbLabel := " [ ] " + p.checkLabel + " "
+		if bw := runewidth.StringWidth(cbLabel) + 4; bw > innerW {
+			innerW = bw
+		}
+		if hw := runewidth.StringWidth("Tab: Options   Enter: OK   Esc: Cancel") + 4; hw > innerW {
+			innerW = hw
+		}
+	}
 
 	btnFocusIdx := p.sel
 	if p.kind == popCopyMove && p.focus != focusButtons {
@@ -899,7 +968,10 @@ func (m *model) buildDialogPopupLayout(p *popup, maxScreenW int) ([]string, int,
 				text += "_"
 			}
 		} else {
-			text = string(p.buf) + "_"
+			text = string(p.buf)
+			if !(p.checkLabel != "" && p.focusSave) {
+				text += "_"
+			}
 		}
 		field := t.DialogInput + fitLeft(text, fieldW) + base
 		lines = append(lines, "")
@@ -923,6 +995,21 @@ func (m *model) buildDialogPopupLayout(p *popup, maxScreenW int) ([]string, int,
 			hit.saveRow = 1 + len(lines)
 			lines = append(lines, "  "+cbRendered)
 			lines = append(lines, "", centerVis("Tab: Save   Enter: OK   Esc: Cancel", innerW))
+		} else if p.kind == popInput && p.checkLabel != "" {
+			cbBox := "[ ]"
+			if p.saveChecked {
+				cbBox = "[×]"
+			}
+			cbText := " " + cbBox + " " + p.checkLabel + " "
+			cbRoom := max(1, innerW-4)
+			cbRendered := cbText
+			if p.focusSave {
+				cbRendered = t.DialogBtnSel + fit(cbText, min(runewidth.StringWidth(cbText), cbRoom)) + base
+			}
+			lines = append(lines, "")
+			hit.saveRow = 1 + len(lines)
+			lines = append(lines, "  "+cbRendered)
+			lines = append(lines, "", centerVis("Tab: Options   Enter: OK   Esc: Cancel", innerW))
 		} else {
 			lines = append(lines, "", centerVis("Enter: OK   Esc: Cancel", innerW))
 		}
@@ -1022,6 +1109,8 @@ func (m *model) buildProgressBoxLayout(maxScreenW int) ([]string, int, dialogHit
 		lines = append(lines, centerVis(fmt.Sprintf("[%s] %5.1f%%", bar, pct), innerW))
 		if m.opLabel == "scanning" {
 			lines = append(lines, centerVis(fmt.Sprintf("%d / %d hosts", m.opDoneN, m.opTotalN), innerW))
+		} else if m.opLabel == "deleting" {
+			lines = append(lines, centerVis(fmt.Sprintf("%d / %d items", m.opDoneN, m.opTotalN), innerW))
 		} else {
 			lines = append(lines, centerVis(fmt.Sprintf("%s / %s", humanSize(m.opDoneN), humanSize(m.opTotalN)), innerW))
 		}
