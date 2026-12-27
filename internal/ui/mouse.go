@@ -871,12 +871,30 @@ func (m *model) viewerMouse(msg tea.MouseMsg, w, h int) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	}
+	if v.search.open {
+		return m.viewerSearchMouse(msg, w, h)
+	}
+	if v.helpOpen {
+		if msg.Action != tea.MouseActionPress || msg.Button != tea.MouseButtonLeft {
+			return m, nil
+		}
+		helpPop := v.helpPopup()
+		_, _, hit := m.buildDialogPopupLayout(helpPop, w)
+		top := max(0, (h-hit.outerH)/2)
+		left := max(0, (w-hit.outerW)/2)
+		if btnIdx := popupButtonHit(helpPop, hit, top, left, msg.X, msg.Y); btnIdx >= 0 {
+			v.helpOpen = false
+		}
+		return m, nil
+	}
 
 	if msg.Button == tea.MouseButtonWheelUp {
+		m.message = ""
 		m.moveViewer(-mouseWheelStep)
 		return m, nil
 	}
 	if msg.Button == tea.MouseButtonWheelDown {
+		m.message = ""
 		m.moveViewer(mouseWheelStep)
 		return m, nil
 	}
@@ -889,12 +907,20 @@ func (m *model) viewerMouse(msg tea.MouseMsg, w, h int) (tea.Model, tea.Cmd) {
 	if msg.Y == h-1 {
 		slot := keyBarHit(msg.X, w, len(viewerKeyBarSlots))
 		switch slot {
+		case 0:
+			v.helpOpen = true
 		case 1:
 			if v.rw {
 				return m.saveViewer()
 			}
 		case 2, 9:
 			return m.viewerEsc()
+		case 5:
+			m.viewerStepMatch(false)
+		case 6:
+			m.openViewerSearch(false, false)
+		case 7:
+			m.viewerStepMatch(true)
 		}
 		return m, nil
 	}
@@ -904,6 +930,7 @@ func (m *model) viewerMouse(msg tea.MouseMsg, w, h int) (tea.Model, tea.Cmd) {
 	if msg.Y >= 1 && msg.Y <= ch {
 		lineIdx := v.offset + (msg.Y - 1)
 		if lineIdx >= 0 && lineIdx < len(v.lines) {
+			m.message = ""
 			prevLine := v.cursor
 			v.cursor = lineIdx
 			if v.rw {
@@ -912,6 +939,8 @@ func (m *model) viewerMouse(msg tea.MouseMsg, w, h int) (tea.Model, tea.Cmd) {
 					startCol = v.colOffset
 				}
 				m.cursorCol = viewerColAtX(v.lines[lineIdx], startCol, msg.X)
+			} else if lineIdx != prevLine {
+				v.colOffset = 0
 			}
 			m.moveViewer(0)
 		}

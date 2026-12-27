@@ -61,12 +61,14 @@ type Theme struct {
 	Shadow          string // Turbo Vision drop shadow (dim text on near-black)
 
 	// Full-screen viewer / editor (F3/F4)
-	ViewerBG      string
-	ViewerFG      string
-	ViewerBase    string
-	ViewerBar     string // top info bar
-	ViewerCurLine string // subtle highlight on current line
-	ViewerCurCell string // block cursor cell in edit mode
+	ViewerBG       string
+	ViewerFG       string
+	ViewerBase     string
+	ViewerBar      string // top info bar
+	ViewerCurLine  string // subtle highlight on current line
+	ViewerCurCell  string // block cursor cell in edit mode
+	ViewerMatch    string // search match highlight
+	ViewerCurMatch string // active (current) search match highlight
 }
 
 // ThemeClassicGray is the default classic gray theme (#555555 panels,
@@ -117,12 +119,14 @@ var ThemeClassicGray = Theme{
 	ProgressTrack:   "\x1b[38;5;243;48;5;250m",
 	Shadow:          "\x1b[38;5;240;48;5;232m",
 
-	ViewerBG:      "\x1b[48;5;237m",
-	ViewerFG:      "\x1b[38;5;253m",
-	ViewerBase:    "\x1b[48;5;237;38;5;253m",
-	ViewerBar:     "\x1b[30;48;5;37m",
-	ViewerCurLine: "\x1b[48;5;239;38;5;255m",
-	ViewerCurCell: "\x1b[30;48;5;226m",
+	ViewerBG:       "\x1b[48;5;237m",
+	ViewerFG:       "\x1b[38;5;253m",
+	ViewerBase:     "\x1b[48;5;237;38;5;253m",
+	ViewerBar:      "\x1b[30;48;5;37m",
+	ViewerCurLine:  "\x1b[48;5;239;38;5;255m",
+	ViewerCurCell:  "\x1b[30;48;5;226m",
+	ViewerMatch:    "\x1b[48;5;37;30m",
+	ViewerCurMatch: "\x1b[1;48;5;214;30m",
 }
 
 // ThemeClassicBlue is the classic deep navy-blue palette (#0000AA
@@ -173,12 +177,14 @@ var ThemeClassicBlue = Theme{
 	ProgressTrack:   "\x1b[38;5;243;48;5;250m",
 	Shadow:          "\x1b[38;5;240;48;5;232m",
 
-	ViewerBG:      "\x1b[48;5;18m",
-	ViewerFG:      "\x1b[38;5;159m",
-	ViewerBase:    "\x1b[48;5;18;38;5;159m",
-	ViewerBar:     "\x1b[30;48;5;37m",
-	ViewerCurLine: "\x1b[48;5;24;38;5;255m",
-	ViewerCurCell: "\x1b[30;48;5;226m",
+	ViewerBG:       "\x1b[48;5;18m",
+	ViewerFG:       "\x1b[38;5;159m",
+	ViewerBase:     "\x1b[48;5;18;38;5;159m",
+	ViewerBar:      "\x1b[30;48;5;37m",
+	ViewerCurLine:  "\x1b[48;5;24;38;5;255m",
+	ViewerCurCell:  "\x1b[30;48;5;226m",
+	ViewerMatch:    "\x1b[48;5;37;30m",
+	ViewerCurMatch: "\x1b[1;48;5;214;30m",
 }
 
 var builtinThemes = []Theme{ThemeClassicGray, ThemeClassicBlue}

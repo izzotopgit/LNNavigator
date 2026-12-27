@@ -714,7 +714,7 @@ func (m *model) openHelpPopup() {
 			"F2, s          Cycle sort        v    Cycle panel view",
 			"a              Toggle Attr col   F9   Menu (SSH / Network)",
 			"r / S (in net) Passive refresh / Active /24 SMB scan",
-			"F3 / F4        View / Edit file",
+			"F3 / F4        View / Edit (F7 or / search, n/N/F8/F6 next)",
 			"F5 / F6        Copy / Move or Rename (with overwrite options)",
 			"F7 / F8        Make dir / Delete",
 			"Alt+F7, Ctrl+F Recursive file / content search",

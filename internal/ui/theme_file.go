@@ -110,11 +110,13 @@ type themeColors struct {
 	ProgressTrack   colorStyle `json:"progress_track,omitempty"`
 	Shadow          colorStyle `json:"shadow,omitempty"`
 
-	ViewerBG      string     `json:"viewer_bg,omitempty"`
-	ViewerFG      string     `json:"viewer_fg,omitempty"`
-	ViewerBar     colorStyle `json:"viewer_bar,omitempty"`
-	ViewerCurLine colorStyle `json:"viewer_cur_line,omitempty"`
-	ViewerCurCell colorStyle `json:"viewer_cur_cell,omitempty"`
+	ViewerBG       string     `json:"viewer_bg,omitempty"`
+	ViewerFG       string     `json:"viewer_fg,omitempty"`
+	ViewerBar      colorStyle `json:"viewer_bar,omitempty"`
+	ViewerCurLine  colorStyle `json:"viewer_cur_line,omitempty"`
+	ViewerCurCell  colorStyle `json:"viewer_cur_cell,omitempty"`
+	ViewerMatch    colorStyle `json:"viewer_match,omitempty"`
+	ViewerCurMatch colorStyle `json:"viewer_cur_match,omitempty"`
 }
 
 // themeFile is the on-disk JSON schema for ~/.config/lnn/themes/*.json.
@@ -178,11 +180,13 @@ var (
 			ProgressTrack:   colorStyle{FG: "243", BG: "250"},
 			Shadow:          colorStyle{FG: "240", BG: "232"},
 
-			ViewerBG:      "237",
-			ViewerFG:      "253",
-			ViewerBar:     colorStyle{FG: "black", BG: "37"},
-			ViewerCurLine: colorStyle{FG: "255", BG: "239"},
-			ViewerCurCell: colorStyle{FG: "black", BG: "226"},
+			ViewerBG:       "237",
+			ViewerFG:       "253",
+			ViewerBar:      colorStyle{FG: "black", BG: "37"},
+			ViewerCurLine:  colorStyle{FG: "255", BG: "239"},
+			ViewerCurCell:  colorStyle{FG: "black", BG: "226"},
+			ViewerMatch:    colorStyle{FG: "black", BG: "37"},
+			ViewerCurMatch: colorStyle{FG: "black", BG: "214", Bold: boolPtr(true)},
 		},
 	}
 
@@ -231,11 +235,13 @@ var (
 			ProgressTrack:   colorStyle{FG: "243", BG: "250"},
 			Shadow:          colorStyle{FG: "240", BG: "232"},
 
-			ViewerBG:      "18",
-			ViewerFG:      "159",
-			ViewerBar:     colorStyle{FG: "black", BG: "37"},
-			ViewerCurLine: colorStyle{FG: "255", BG: "24"},
-			ViewerCurCell: colorStyle{FG: "black", BG: "226"},
+			ViewerBG:       "18",
+			ViewerFG:       "159",
+			ViewerBar:      colorStyle{FG: "black", BG: "37"},
+			ViewerCurLine:  colorStyle{FG: "255", BG: "24"},
+			ViewerCurCell:  colorStyle{FG: "black", BG: "226"},
+			ViewerMatch:    colorStyle{FG: "black", BG: "37"},
+			ViewerCurMatch: colorStyle{FG: "black", BG: "214", Bold: boolPtr(true)},
 		},
 	}
 )
@@ -399,6 +405,8 @@ func mergeThemeColors(base, over themeColors) themeColors {
 	out.ViewerBar = mergeStyle(out.ViewerBar, over.ViewerBar)
 	out.ViewerCurLine = mergeStyle(out.ViewerCurLine, over.ViewerCurLine)
 	out.ViewerCurCell = mergeStyle(out.ViewerCurCell, over.ViewerCurCell)
+	out.ViewerMatch = mergeStyle(out.ViewerMatch, over.ViewerMatch)
+	out.ViewerCurMatch = mergeStyle(out.ViewerCurMatch, over.ViewerCurMatch)
 	return out
 }
 
@@ -497,6 +505,8 @@ func compileThemeFile(spec themeFile) (Theme, themeFile, error) {
 		{&t.ViewerBar, "viewer_bar", merged.ViewerBar, "", false, false},
 		{&t.ViewerCurLine, "viewer_cur_line", merged.ViewerCurLine, "", false, false},
 		{&t.ViewerCurCell, "viewer_cur_cell", merged.ViewerCurCell, "", false, false},
+		{&t.ViewerMatch, "viewer_match", merged.ViewerMatch, "", false, false},
+		{&t.ViewerCurMatch, "viewer_cur_match", merged.ViewerCurMatch, "", false, false},
 	}
 
 	for _, s := range slots {
