@@ -584,6 +584,8 @@ func (m *model) popupMouse(msg tea.MouseMsg, w, h int) (tea.Model, tea.Cmd) {
 		return m.smbCredsMouse(msg, p, w, h)
 	case popSMBQuickConnect:
 		return m.smbQuickConnectMouse(msg, p, w, h)
+	case popFind:
+		return m.findMouse(msg, p, w, h)
 	}
 
 	if msg.Action != tea.MouseActionPress || msg.Button != tea.MouseButtonLeft {

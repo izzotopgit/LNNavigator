@@ -26,6 +26,10 @@ An orthodox file manager for the terminal inspired by DOS Navigator
   single or batch Copy (`F5`), Move/Rename (`F6`), Mkdir (`F7`), and Delete
   (`F8`) with combined progress bars and per-file overwrite/skip/append/refresh
   conflict dialogs.
+- **File search** — Recursive search by filename glob/mask and/or text content
+  (`Alt+F7` / `Ctrl+F` / `F9 -> File -> Find file...`) across local, SFTP, SMB,
+  and archive panels with live streaming results, line-number previews, direct
+  `F3`/`F4` view/edit, and one-key `Enter` jump-to-result.
 - **Built-in viewer & editor** — Full-screen read-only viewer (`F3`) and text
   editor (`F4`, 1 MiB limit, save prompt on close).
 - **Archive VFS** — Browse `.zip`, `.tar`, `.tar.gz`/`.tgz`, and
@@ -62,6 +66,7 @@ F4                 edit file (F2 / Ctrl+S save, Esc close/confirm)
 F5                 copy / extract to other panel
 F6                 move to other panel (rename if same dir)
 F7                 make directory
+Alt+F7 / Ctrl+F    recursive file & text content search (jump/view/edit results)
 F8                 delete (danger confirm, default No)
 Insert / Ctrl+T    tag/untag focused item and move down (right-click also tags)
 + / - / *          select by mask / unselect by mask / invert file selection
@@ -96,6 +101,8 @@ internal/ui/menu.go        F9 pull-down top menu & cascading submenus
 internal/ui/popup.go       composited Turbo Vision dialogs & drop shadows
 internal/ui/viewer.go      F3 viewer & F4 editor
 internal/ui/fsops.go       TUI-free cross-FS copy/move/delete with cancellation
+internal/ui/find.go        TUI-free recursive name/glob & text content search engine
+internal/ui/find_ui.go     Alt+F7 Find File criteria & live streaming results dialogs
 internal/ui/archive.go     read-only zip/tar Archive VFS
 internal/ui/vfs.go         fileSystem interface, localFS, and SFTP remoteFS
 internal/ui/sshconfig.go   OpenSSH config parser, key scanner, lnn_config writer

@@ -23,6 +23,7 @@ const (
 	popQuickConnect           // DN Quick Connect (SSH) dialog with key dropdown & save checkbox
 	popSMBCreds               // DN SMB Credentials dialog (Domain/User/Pass + Save to OS Keyring)
 	popSMBQuickConnect        // DN Quick Connect (SMB) dialog
+	popFind                   // DN Alt+F7 Find File criteria form & live results dialog
 )
 
 // Focus sections inside popCopyMove.
@@ -92,6 +93,7 @@ type popup struct {
 	qc            *quickConnectState    // state for popQuickConnect
 	sc            *smbCredsState        // state for popSMBCreds
 	sqc           *smbQuickConnectState // state for popSMBQuickConnect
+	find          *findDialogState      // state for popFind
 }
 
 // pendingOp describes the file or connection operation a popup confirms.
@@ -144,6 +146,9 @@ func (m *model) popupKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 	if p.kind == popSMBQuickConnect {
 		return m.smbQuickConnectKey(msg)
+	}
+	if p.kind == popFind {
+		return m.findKey(msg)
 	}
 	if s == "esc" {
 		return m.cancelPopup()
@@ -438,6 +443,9 @@ func (m *model) commitPopup() (tea.Model, tea.Cmd) {
 
 // closePopup dismisses the popup and clears the pending operation.
 func (m *model) closePopup() {
+	if m.pop != nil && m.pop.find != nil {
+		m.pop.find.stop()
+	}
 	m.pop = nil
 	m.pending = pendingOp{}
 	m.message = ""
@@ -708,6 +716,7 @@ func (m *model) openHelpPopup() {
 			"F3 / F4        View / Edit file",
 			"F5 / F6        Copy / Move or Rename (with overwrite options)",
 			"F7 / F8        Make dir / Delete",
+			"Alt+F7, Ctrl+F Recursive file / content search",
 			"Ins / Ctrl+T   Tag item          +/-/* Mask select/invert",
 			": / !          Command line      Ctrl+O Toggle output / shell",
 			"Alt+Enter      Paste filename    Alt+T/P/O Paste tags/dirs",
@@ -866,6 +875,9 @@ func (m *model) buildPopupBox(maxScreenW int) ([]string, int) {
 		}
 		if m.pop.kind == popSMBQuickConnect && m.pop.sqc != nil {
 			return m.buildSMBQuickConnectBox(m.pop, maxScreenW)
+		}
+		if m.pop.kind == popFind && m.pop.find != nil {
+			return m.buildFindBox(m.pop, maxScreenW)
 		}
 		return m.buildDialogPopup(m.pop, maxScreenW)
 	}
