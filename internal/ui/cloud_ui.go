@@ -258,8 +258,7 @@ func (m *model) finishCloudConnect(remote *remoteFS, err error) (tea.Model, tea.
 	if oldRemote == nil && oldSMB == nil && oldFTP == nil && oldS3 == nil && !p.netBrowse {
 		p.localPath = p.path
 	}
-	p.archive = nil
-	p.archDir = ""
+	p.closeArchive()
 	p.netBrowse = false
 	p.smb = nil
 	p.ftp = nil

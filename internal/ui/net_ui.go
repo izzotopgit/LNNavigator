@@ -703,8 +703,7 @@ func (m *model) finishNetDiscover(hosts []netHost, active bool, err error) (tea.
 	p.smb = nil
 	p.ftp = nil
 	p.s3 = nil
-	p.archive = nil
-	p.archDir = ""
+	p.closeArchive()
 	p.netBrowse = true
 	p.netHosts = hosts
 	if active {
@@ -834,8 +833,7 @@ func (m *model) finishSMBConnect(cli *smbClient, err error) (tea.Model, tea.Cmd)
 	p.remote = nil
 	p.ftp = nil
 	p.s3 = nil
-	p.archive = nil
-	p.archDir = ""
+	p.closeArchive()
 	p.netBrowse = false
 	p.smb = cli
 	p.path = "/"

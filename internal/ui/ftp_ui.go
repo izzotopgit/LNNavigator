@@ -816,8 +816,7 @@ func (m *model) finishFTPConnect(ffs *ftpFS, err error) (tea.Model, tea.Cmd) {
 	p.remote = nil
 	p.smb = nil
 	p.s3 = nil
-	p.archive = nil
-	p.archDir = ""
+	p.closeArchive()
 	p.netBrowse = false
 	p.ftp = ffs
 	p.path = ffs.homeDir

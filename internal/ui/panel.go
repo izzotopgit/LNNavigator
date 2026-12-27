@@ -31,15 +31,16 @@ type entry struct {
 
 // panelLoc captures a visited panel location for per-panel [ / ] history.
 type panelLoc struct {
-	path      string
-	remote    *remoteFS
-	smb       *smbClient
-	smbShare  string
-	ftp       *ftpFS
-	s3        *s3FS
-	netBrowse bool
-	archFile  string
-	archDir   string
+	path        string
+	remote      *remoteFS
+	smb         *smbClient
+	smbShare    string
+	ftp         *ftpFS
+	s3          *s3FS
+	netBrowse   bool
+	archFile    string // local host archive file path (empty for remote temp caches)
+	archDisplay string // visible archive root (matches p.archive.displayRoot while open)
+	archDir     string
 }
 
 // panel is one file panel: a local, remote SFTP/SMB/FTP, network browser,
@@ -79,6 +80,27 @@ type panel struct {
 // inArchive reports whether the panel is currently browsing inside an archive.
 func (p *panel) inArchive() bool {
 	return p.archive != nil
+}
+
+// closeArchive clears p.archive and deletes its temporary local cache
+// file if it was downloaded from a remote filesystem. Local archives
+// are never removed.
+func (p *panel) closeArchive() {
+	if p.archive != nil {
+		_ = p.archive.Close()
+		p.archive = nil
+	}
+	p.archDir = ""
+}
+
+// setArchive binds afs and innerDir to the panel, closing any prior
+// different temp archive first.
+func (p *panel) setArchive(afs *archiveFS, dir string) {
+	if p.archive != nil && p.archive != afs {
+		_ = p.archive.Close()
+	}
+	p.archive = afs
+	p.archDir = dir
 }
 
 // isNetwork reports whether the panel is in LAN Network Browser mode.
@@ -158,27 +180,40 @@ func (p *panel) currentLoc() panelLoc {
 	if p.netBrowse {
 		return panelLoc{netBrowse: true}
 	}
-	if p.smb != nil {
-		return panelLoc{path: p.path, smb: p.smb, smbShare: p.smb.currentShareName()}
-	}
-	if p.ftp != nil {
-		return panelLoc{path: p.path, ftp: p.ftp}
-	}
-	if p.s3 != nil {
-		return panelLoc{path: p.path, s3: p.s3}
+	loc := panelLoc{path: p.path}
+	switch {
+	case p.smb != nil:
+		loc.smb = p.smb
+		loc.smbShare = p.smb.currentShareName()
+	case p.ftp != nil:
+		loc.ftp = p.ftp
+	case p.s3 != nil:
+		loc.s3 = p.s3
+	case p.remote != nil:
+		loc.remote = p.remote
 	}
 	if p.archive != nil {
-		return panelLoc{path: p.path, archFile: p.archive.filePath, archDir: p.archDir}
+		loc.archDisplay = p.archive.displayRoot
+		if loc.archDisplay == "" {
+			loc.archDisplay = p.archive.filePath
+		}
+		if !p.archive.tempFile {
+			loc.archFile = p.archive.filePath
+		}
+		loc.archDir = p.archDir
 	}
-	return panelLoc{path: p.path, remote: p.remote}
+	return loc
 }
 
 // displayPath returns the panel's visible path (host directory,
 // "net://local", "smb://host[/share]:/path", "sftp://alias:/dir",
-// "ftp[s]://alias:/dir", "s3://alias:/dir", or "/path/to/archive.zip:/sub/dir").
+// "ftp[s]://alias:/dir", "s3://alias:/dir", or "<archive>:/sub/dir").
 func (p *panel) displayPath() string {
 	if p.netBrowse {
 		return "net://local"
+	}
+	if p.archive != nil {
+		return p.archive.displayPath(p.archDir)
 	}
 	if p.smb != nil {
 		return p.smb.displayPathFor(p.path)
@@ -191,9 +226,6 @@ func (p *panel) displayPath() string {
 	}
 	if p.remote != nil {
 		return p.remote.displayPrefix() + ":" + p.path
-	}
-	if p.archive != nil {
-		return p.archive.filePath + ":/" + p.archDir
 	}
 	return p.path
 }
@@ -316,6 +348,29 @@ func (p *panel) reloadSelect(targetName string, keepIdx bool) {
 		p.measureColumns()
 		p.restoreCursor(targetName, keepIdx, prevCursor, prevOffset)
 		return
+	} else if p.archive != nil {
+		p.entries = append(p.entries, entry{
+			name:     "..",
+			isDir:    true,
+			isParent: true,
+		})
+		for _, ae := range p.archive.listDir(p.archDir) {
+			e := entry{
+				name:      ae.name,
+				isDir:     ae.isDir,
+				isSymlink: ae.isSymlink,
+				size:      ae.size,
+				modTime:   ae.modTime,
+				mode:      ae.mode,
+			}
+			if e.isDir {
+				p.totalDirs++
+			} else {
+				p.totalFiles++
+				p.totalBytes += e.size
+			}
+			p.entries = append(p.entries, e)
+		}
 	} else if p.smb != nil && p.smb.currentShareName() != "" {
 		// Always show ".." inside a mounted SMB share so root "/" steps back
 		// to the host share list (smb://host).
@@ -346,29 +401,6 @@ func (p *panel) reloadSelect(targetName string, keepIdx bool) {
 				size:      info.Size(),
 				modTime:   info.ModTime(),
 				mode:      info.Mode(),
-			}
-			if e.isDir {
-				p.totalDirs++
-			} else {
-				p.totalFiles++
-				p.totalBytes += e.size
-			}
-			p.entries = append(p.entries, e)
-		}
-	} else if p.archive != nil {
-		p.entries = append(p.entries, entry{
-			name:     "..",
-			isDir:    true,
-			isParent: true,
-		})
-		for _, ae := range p.archive.listDir(p.archDir) {
-			e := entry{
-				name:      ae.name,
-				isDir:     ae.isDir,
-				isSymlink: ae.isSymlink,
-				size:      ae.size,
-				modTime:   ae.modTime,
-				mode:      ae.mode,
 			}
 			if e.isDir {
 				p.totalDirs++
@@ -980,9 +1012,6 @@ func (p *panel) chdir(height int) (string, error) {
 	}
 	if p.smb != nil && p.smb.currentShareName() != "" {
 		if !e.isDir {
-			if isArchivePath(e.name) {
-				return "", errors.New("copy archive locally with F5 to browse")
-			}
 			return "", nil
 		}
 		target := p.smb.Join(p.path, e.name)
@@ -1007,9 +1036,6 @@ func (p *panel) chdir(height int) (string, error) {
 	}
 	if p.ftp != nil {
 		if !e.isDir && !e.isSymlink {
-			if isArchivePath(e.name) {
-				return "", errors.New("copy archive locally with F5 to browse")
-			}
 			return "", nil
 		}
 		target := p.ftp.Join(p.path, e.name)
@@ -1034,9 +1060,6 @@ func (p *panel) chdir(height int) (string, error) {
 	}
 	if p.s3 != nil {
 		if !e.isDir {
-			if isArchivePath(e.name) {
-				return "", errors.New("copy archive locally with F5 to browse")
-			}
 			return "", nil
 		}
 		target := p.s3.Join(p.path, e.name)
@@ -1054,9 +1077,6 @@ func (p *panel) chdir(height int) (string, error) {
 	}
 	if p.remote != nil {
 		if !e.isDir {
-			if isArchivePath(e.name) {
-				return "", errors.New("copy archive locally with F5 to browse")
-			}
 			return "", nil
 		}
 		target := p.remote.Join(p.path, e.name)
@@ -1080,19 +1100,7 @@ func (p *panel) chdir(height int) (string, error) {
 		return p.displayPath(), nil
 	}
 	if !e.isDir {
-		if !isArchivePath(e.name) {
-			return "", nil
-		}
-		archPath := filepath.Join(p.path, e.name)
-		afs, err := openArchive(archPath)
-		if err != nil {
-			return "", fmt.Errorf("archive: %w", err)
-		}
-		p.archive = afs
-		p.archDir = ""
-		p.pushHistory(p.currentLoc())
-		p.reloadFresh()
-		return p.displayPath(), nil
+		return "", nil
 	}
 	target := filepath.Join(p.path, e.name)
 	info, err := os.Stat(target)
@@ -1105,8 +1113,7 @@ func (p *panel) chdir(height int) (string, error) {
 	prevPath := p.path
 	prevLocal := p.localPath
 	clean := filepath.Clean(target)
-	p.archive = nil
-	p.archDir = ""
+	p.closeArchive()
 	p.path = clean
 	p.localPath = clean
 	p.reloadFresh()
@@ -1138,10 +1145,9 @@ func (p *panel) chdirUp(height int) {
 			p.ensureVisible(height)
 			return
 		}
-		// Exit archive back to its containing host directory.
-		archName := filepath.Base(p.archive.filePath)
-		p.archive = nil
-		p.archDir = ""
+		// Exit archive back to its containing local or remote directory.
+		archName := p.archive.baseName()
+		p.closeArchive()
 		p.pushHistory(p.currentLoc())
 		p.reloadSelect(archName, false)
 		p.ensureVisible(height)
@@ -1217,8 +1223,7 @@ func (p *panel) chdirUp(height int) {
 // gotoDir moves the panel to a host directory and records it in history.
 func (p *panel) gotoDir(dirPath string) {
 	clean := filepath.Clean(dirPath)
-	p.archive = nil
-	p.archDir = ""
+	p.closeArchive()
 	p.path = clean
 	p.localPath = clean
 	p.pushHistory(p.currentLoc())
@@ -1228,6 +1233,7 @@ func (p *panel) gotoDir(dirPath string) {
 // gotoRemoteDir moves an SFTP panel to a remote directory and records it in history.
 func (p *panel) gotoRemoteDir(dirPath string) {
 	clean := p.remote.Clean(dirPath)
+	p.closeArchive()
 	p.path = clean
 	p.pushHistory(p.currentLoc())
 	p.reloadFresh()
@@ -1265,6 +1271,9 @@ func (p *panel) jumpToDirSelect(dirPath, name string, height int) error {
 		p.ensureVisible(height)
 		return err
 	}
+	if prevArch != nil {
+		_ = prevArch.Close()
+	}
 	if !sameDir {
 		p.pushHistory(p.currentLoc())
 	}
@@ -1279,8 +1288,7 @@ func (p *panel) jumpToArchiveSelect(afs *archiveFS, innerDir, name string, heigh
 		return errors.New("archive is not open")
 	}
 	sameLoc := p.archive == afs && p.archDir == innerDir
-	p.archive = afs
-	p.archDir = innerDir
+	p.setArchive(afs, innerDir)
 	p.reloadSelect(name, false)
 	if !sameLoc {
 		p.pushHistory(p.currentLoc())
@@ -1299,83 +1307,33 @@ func (p *panel) pushHistory(loc panelLoc) {
 	p.histIdx = len(p.history) - 1
 }
 
-// applyHistoryLoc restores a host, remote SFTP, or archive location from history.
+// applyHistoryLoc restores a host, remote, or archive location from history.
 func (p *panel) applyHistoryLoc(loc panelLoc) bool {
 	if loc.netBrowse {
+		p.closeArchive()
 		p.netBrowse = true
 		p.remote = nil
 		p.smb = nil
 		p.ftp = nil
 		p.s3 = nil
-		p.archive = nil
-		p.archDir = ""
 		p.reloadFresh()
 		return true
 	}
-	if loc.smb != nil {
-		p.netBrowse = false
-		p.remote = nil
-		p.ftp = nil
-		p.s3 = nil
-		p.archive = nil
-		p.archDir = ""
-		p.smb = loc.smb
-		if loc.smbShare == "" {
-			p.smb.unmountShare()
-			p.path = "/"
-		} else {
-			if p.smb.currentShareName() != loc.smbShare {
-				return false
-			}
-			p.path = loc.path
+	if loc.archDisplay != "" || loc.archFile != "" {
+		// Moving within the currently open archive (local or remote).
+		if p.archive != nil && ((loc.archDisplay != "" && p.archive.displayRoot == loc.archDisplay) || (loc.archFile != "" && p.archive.filePath == loc.archFile)) {
+			p.archDir = loc.archDir
+			p.reloadFresh()
+			return true
 		}
-		p.reloadFresh()
-		return true
-	}
-	if loc.ftp != nil {
-		p.netBrowse = false
-		p.smb = nil
-		p.remote = nil
-		p.s3 = nil
-		p.ftp = loc.ftp
-		p.archive = nil
-		p.archDir = ""
-		p.path = loc.path
-		p.reloadFresh()
-		return true
-	}
-	if loc.s3 != nil {
-		p.netBrowse = false
-		p.smb = nil
-		p.remote = nil
-		p.ftp = nil
-		p.s3 = loc.s3
-		p.archive = nil
-		p.archDir = ""
-		p.path = loc.path
-		p.reloadFresh()
-		return true
-	}
-	if loc.remote != nil {
-		p.netBrowse = false
-		p.smb = nil
-		p.ftp = nil
-		p.s3 = nil
-		p.remote = loc.remote
-		p.archive = nil
-		p.archDir = ""
-		p.path = loc.path
-		p.reloadFresh()
-		return true
-	}
-	if loc.archFile != "" {
-		afs := p.archive
-		if afs == nil || afs.filePath != loc.archFile {
-			var err error
-			afs, err = openArchive(loc.archFile)
-			if err != nil {
-				return false
-			}
+		// Re-opening a local archive from history; remote temp caches are
+		// removed on exit so we never block the UI re-downloading them.
+		if loc.archFile == "" {
+			return false
+		}
+		afs, err := openArchive(loc.archFile)
+		if err != nil {
+			return false
 		}
 		p.netBrowse = false
 		p.smb = nil
@@ -1383,47 +1341,122 @@ func (p *panel) applyHistoryLoc(loc panelLoc) bool {
 		p.s3 = nil
 		p.remote = nil
 		p.path = filepath.Dir(loc.archFile)
-		p.archive = afs
-		p.archDir = loc.archDir
+		p.setArchive(afs, loc.archDir)
 		p.reloadFresh()
 		return true
 	}
+	if loc.smb != nil {
+		if loc.smbShare != "" && loc.smb.currentShareName() != loc.smbShare {
+			return false
+		}
+		p.closeArchive()
+		p.netBrowse = false
+		p.remote = nil
+		p.ftp = nil
+		p.s3 = nil
+		p.smb = loc.smb
+		if loc.smbShare == "" {
+			p.smb.unmountShare()
+			p.path = "/"
+		} else {
+			p.path = loc.path
+		}
+		p.reloadFresh()
+		return true
+	}
+	if loc.ftp != nil {
+		p.closeArchive()
+		p.netBrowse = false
+		p.smb = nil
+		p.remote = nil
+		p.s3 = nil
+		p.ftp = loc.ftp
+		p.path = loc.path
+		p.reloadFresh()
+		return true
+	}
+	if loc.s3 != nil {
+		p.closeArchive()
+		p.netBrowse = false
+		p.smb = nil
+		p.remote = nil
+		p.ftp = nil
+		p.s3 = loc.s3
+		p.path = loc.path
+		p.reloadFresh()
+		return true
+	}
+	if loc.remote != nil {
+		p.closeArchive()
+		p.netBrowse = false
+		p.smb = nil
+		p.ftp = nil
+		p.s3 = nil
+		p.remote = loc.remote
+		p.path = loc.path
+		p.reloadFresh()
+		return true
+	}
+	p.closeArchive()
 	p.netBrowse = false
 	p.smb = nil
 	p.ftp = nil
 	p.s3 = nil
 	p.remote = nil
-	p.archive = nil
-	p.archDir = ""
 	p.path = loc.path
 	p.localPath = loc.path
 	p.reloadFresh()
 	return true
 }
 
-// histBack/histFwd walk the directory history.
+// histBack/histFwd walk the directory history, skipping closed remote
+// archive temp entries that can no longer be restored synchronously.
 func (p *panel) histBack() bool {
 	if p.histIdx == 0 {
 		return false
 	}
-	p.histIdx--
-	if !p.applyHistoryLoc(p.history[p.histIdx]) {
-		p.histIdx++
+	cur := p.currentLoc()
+	skippedClosed := false
+	for idx := p.histIdx - 1; idx >= 0; idx-- {
+		loc := p.history[idx]
+		if skippedClosed && loc == cur {
+			continue
+		}
+		if p.applyHistoryLoc(loc) {
+			p.histIdx = idx
+			return true
+		}
+		if loc.archDisplay != "" && loc.archFile == "" {
+			skippedClosed = true
+			continue
+		}
 		return false
 	}
-	return true
+	return false
 }
 
 func (p *panel) histFwd() bool {
 	if p.histIdx >= len(p.history)-1 {
 		return false
 	}
-	p.histIdx++
-	if !p.applyHistoryLoc(p.history[p.histIdx]) {
-		p.histIdx--
+	cur := p.currentLoc()
+	skippedClosed := false
+	for idx := p.histIdx + 1; idx < len(p.history); idx++ {
+		loc := p.history[idx]
+		if skippedClosed && loc == cur {
+			continue
+		}
+		if p.applyHistoryLoc(loc) {
+			p.histIdx = idx
+			return true
+		}
+		if loc.archDisplay != "" && loc.archFile == "" {
+			skippedClosed = true
+			continue
+		}
 		return false
 	}
-	return true
+	return false
 }
 
 // pageSize returns how many entries fit in one visible panel page.

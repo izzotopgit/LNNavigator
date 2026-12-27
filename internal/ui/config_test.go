@@ -260,6 +260,28 @@ func TestConfigRoundTripAndStartupApply(t *testing.T) {
 		t.Errorf("minimal config unexpectedly disabled showAttr: left=%v right=%v",
 			m3.panels[0].showAttr, m3.panels[1].showAttr)
 	}
+	if m3.effectiveRemoteArchivePromptMB() != defaultRemoteArchivePromptMB {
+		t.Errorf("minimal config remoteArchivePromptMB = %d, want default %d",
+			m3.effectiveRemoteArchivePromptMB(), defaultRemoteArchivePromptMB)
+	}
+
+	// Explicit remote_archive_prompt_mb: 0 (always prompt) and local_tar_prompt_mb: 64 round-trip cleanly.
+	if err := os.WriteFile(cfgPath, []byte(`{"remote_archive_prompt_mb": 0, "local_tar_prompt_mb": 64}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m4 := NewModelWithOptions(dir, dir, LaunchOptions{ConfigDir: cfgDir}).(*model)
+	if m4.effectiveRemoteArchivePromptMB() != 0 {
+		t.Errorf("remoteArchivePromptMB = %d, want 0", m4.effectiveRemoteArchivePromptMB())
+	}
+	if m4.effectiveLocalTarPromptMB() != 64 {
+		t.Errorf("localTarPromptMB = %d, want 64", m4.effectiveLocalTarPromptMB())
+	}
+	m4.saveSettings()
+	m5 := NewModelWithOptions(dir, dir, LaunchOptions{ConfigDir: cfgDir}).(*model)
+	if m5.effectiveRemoteArchivePromptMB() != 0 || m5.effectiveLocalTarPromptMB() != 64 {
+		t.Errorf("re-saved thresholds = (%d, %d), want (0, 64)",
+			m5.effectiveRemoteArchivePromptMB(), m5.effectiveLocalTarPromptMB())
+	}
 }
 
 func TestLaunchOptionsThemeOverrideAndMissingFallback(t *testing.T) {

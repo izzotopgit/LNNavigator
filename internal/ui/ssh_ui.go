@@ -878,8 +878,7 @@ func (m *model) finishSSHConnect(remote *remoteFS, err error) (tea.Model, tea.Cm
 		// Remember the local directory so Disconnect returns here.
 		p.localPath = p.path
 	}
-	p.archive = nil
-	p.archDir = ""
+	p.closeArchive()
 	p.netBrowse = false
 	p.smb = nil
 	p.ftp = nil
@@ -941,8 +940,7 @@ func (m *model) disconnectActivePanel() {
 	p.ftp = nil
 	p.s3 = nil
 	p.netBrowse = false
-	p.archive = nil
-	p.archDir = ""
+	p.closeArchive()
 	restore := p.localPath
 	if restore == "" {
 		restore = "/"
@@ -985,6 +983,7 @@ func (m *model) closeAllRemotes() {
 		if p == nil {
 			continue
 		}
+		p.closeArchive()
 		if p.remote != nil && !seenSSH[p.remote] {
 			seenSSH[p.remote] = true
 			_ = p.remote.Close()

@@ -768,8 +768,7 @@ func (m *model) finishS3Connect(sfs *s3FS, err error) (tea.Model, tea.Cmd) {
 	p.remote = nil
 	p.smb = nil
 	p.ftp = nil
-	p.archive = nil
-	p.archDir = ""
+	p.closeArchive()
 	p.netBrowse = false
 	p.s3 = sfs
 	p.path = sfs.homeDir
