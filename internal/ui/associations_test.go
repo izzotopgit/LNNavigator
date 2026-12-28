@@ -372,6 +372,8 @@ func TestSettingsDialogPersistencePanelPathsAndRemoteExclusion(t *testing.T) {
 
 	// Cycle theme to Classic Blue, enable Save local panel paths & Fallback to OS opener, disable Run executables.
 	drive(m, tea.KeyMsg{Type: tea.KeyRight}) // Theme -> Classic Blue
+	drive(m, tea.KeyMsg{Type: tea.KeyDown})  // Viewer (F3) (keep Internal)
+	drive(m, tea.KeyMsg{Type: tea.KeyDown})  // Editor (F4) (keep Internal)
 	drive(m, tea.KeyMsg{Type: tea.KeyDown})  // Save panel state (keep true)
 	drive(m, tea.KeyMsg{Type: tea.KeyDown})  // Save local panel paths
 	drive(m, keyRune(' '))                   // -> true

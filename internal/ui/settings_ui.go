@@ -13,6 +13,10 @@ import (
 // Focus order inside the Turbo Vision Settings dialog.
 const (
 	stFocusTheme = iota
+	stFocusViewerMode
+	stFocusViewerCmd
+	stFocusEditorMode
+	stFocusEditorCmd
 	stFocusSaveState
 	stFocusSavePaths
 	stFocusRunExec
@@ -25,15 +29,19 @@ const (
 
 // settingsDialogState holds interactive form state for File -> Settings -> Edit settings...
 type settingsDialogState struct {
-	focus          int
-	themeIdx       int
-	savePanelState bool
-	savePanelPaths bool
-	runExecutables bool
-	fallbackOSOpen bool
-	remoteArchMB   []rune
-	localTarMB     []rune
-	errMsg         string
+	focus             int
+	themeIdx          int
+	useExternalViewer bool
+	viewerCmd         []rune
+	useExternalEditor bool
+	editorCmd         []rune
+	savePanelState    bool
+	savePanelPaths    bool
+	runExecutables    bool
+	fallbackOSOpen    bool
+	remoteArchMB      []rune
+	localTarMB        []rune
+	errMsg            string
 }
 
 func (m *model) openSettingsDialog() {
@@ -45,14 +53,18 @@ func (m *model) openSettingsDialog() {
 		tIdx = 0
 	}
 	st := &settingsDialogState{
-		focus:          stFocusTheme,
-		themeIdx:       tIdx,
-		savePanelState: m.savePanelState,
-		savePanelPaths: m.savePanelPaths,
-		runExecutables: m.runExecutables,
-		fallbackOSOpen: m.fallbackOSOpen,
-		remoteArchMB:   []rune(strconv.Itoa(m.effectiveRemoteArchivePromptMB())),
-		localTarMB:     []rune(strconv.Itoa(m.effectiveLocalTarPromptMB())),
+		focus:             stFocusTheme,
+		themeIdx:          tIdx,
+		useExternalViewer: m.useExternalViewer,
+		viewerCmd:         []rune(m.externalViewer),
+		useExternalEditor: m.useExternalEditor,
+		editorCmd:         []rune(m.externalEditor),
+		savePanelState:    m.savePanelState,
+		savePanelPaths:    m.savePanelPaths,
+		runExecutables:    m.runExecutables,
+		fallbackOSOpen:    m.fallbackOSOpen,
+		remoteArchMB:      []rune(strconv.Itoa(m.effectiveRemoteArchivePromptMB())),
+		localTarMB:        []rune(strconv.Itoa(m.effectiveLocalTarPromptMB())),
 	}
 	m.pop = &popup{
 		kind:       popSettings,
@@ -65,12 +77,42 @@ func (m *model) openSettingsDialog() {
 	m.pending = pendingOp{kind: "settings"}
 }
 
+func (st *settingsDialogState) canFocus(f int) bool {
+	switch f {
+	case stFocusViewerCmd:
+		return st.useExternalViewer
+	case stFocusEditorCmd:
+		return st.useExternalEditor
+	default:
+		return true
+	}
+}
+
+func (st *settingsDialogState) moveFocus(delta int) {
+	for range stFocusCount {
+		st.focus = (st.focus + delta + stFocusCount) % stFocusCount
+		if st.canFocus(st.focus) {
+			return
+		}
+	}
+}
+
 func (st *settingsDialogState) activeNumBuf() *[]rune {
 	switch st.focus {
 	case stFocusRemoteArchMB:
 		return &st.remoteArchMB
 	case stFocusLocalTarMB:
 		return &st.localTarMB
+	}
+	return nil
+}
+
+func (st *settingsDialogState) activeTextBuf() *[]rune {
+	switch st.focus {
+	case stFocusViewerCmd:
+		return &st.viewerCmd
+	case stFocusEditorCmd:
+		return &st.editorCmd
 	}
 	return nil
 }
@@ -109,10 +151,10 @@ func (m *model) settingsKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "esc":
 		return m.cancelPopup()
 	case "tab", "down":
-		st.focus = (st.focus + 1) % stFocusCount
+		st.moveFocus(1)
 		return m, nil
 	case "shift+tab", "up":
-		st.focus = (st.focus + stFocusCount - 1) % stFocusCount
+		st.moveFocus(-1)
 		return m, nil
 	}
 
@@ -124,6 +166,54 @@ func (m *model) settingsKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		case "right", "l", " ":
 			st.cycleTheme(len(m.themes), 1)
 		case "enter":
+			return m.commitSettings(st)
+		}
+		return m, nil
+
+	case stFocusViewerMode:
+		switch s {
+		case "left", "right", "h", "l", " ":
+			st.useExternalViewer = !st.useExternalViewer
+			st.errMsg = ""
+		case "enter":
+			return m.commitSettings(st)
+		}
+		return m, nil
+
+	case stFocusEditorMode:
+		switch s {
+		case "left", "right", "h", "l", " ":
+			st.useExternalEditor = !st.useExternalEditor
+			st.errMsg = ""
+		case "enter":
+			return m.commitSettings(st)
+		}
+		return m, nil
+
+	case stFocusViewerCmd, stFocusEditorCmd:
+		buf := st.activeTextBuf()
+		if s == "ctrl+u" {
+			*buf = nil
+			st.errMsg = ""
+			return m, nil
+		}
+		switch msg.Type {
+		case tea.KeyRunes:
+			for _, r := range msg.Runes {
+				if r >= 0x20 {
+					*buf = append(*buf, r)
+					st.errMsg = ""
+				}
+			}
+		case tea.KeySpace:
+			*buf = append(*buf, ' ')
+			st.errMsg = ""
+		case tea.KeyBackspace:
+			if len(*buf) > 0 {
+				*buf = (*buf)[:len(*buf)-1]
+				st.errMsg = ""
+			}
+		case tea.KeyEnter:
 			return m.commitSettings(st)
 		}
 		return m, nil
@@ -201,6 +291,18 @@ func parseArchivePromptField(raw []rune, def int) (int, error) {
 }
 
 func (m *model) commitSettings(st *settingsDialogState) (tea.Model, tea.Cmd) {
+	viewerCmd := strings.TrimSpace(string(st.viewerCmd))
+	if st.useExternalViewer && viewerCmd == "" {
+		st.errMsg = "External viewer path/command is required"
+		st.focus = stFocusViewerCmd
+		return m, nil
+	}
+	editorCmd := strings.TrimSpace(string(st.editorCmd))
+	if st.useExternalEditor && editorCmd == "" {
+		st.errMsg = "External editor path/command is required"
+		st.focus = stFocusEditorCmd
+		return m, nil
+	}
 	remoteMB, err := parseArchivePromptField(st.remoteArchMB, defaultRemoteArchivePromptMB)
 	if err != nil {
 		st.errMsg = "Remote archive prompt: " + err.Error()
@@ -218,6 +320,10 @@ func (m *model) commitSettings(st *settingsDialogState) (tea.Model, tea.Cmd) {
 		m.themeIdx = st.themeIdx
 		m.theme = m.themes[st.themeIdx].theme
 	}
+	m.useExternalViewer = st.useExternalViewer
+	m.externalViewer = viewerCmd
+	m.useExternalEditor = st.useExternalEditor
+	m.externalEditor = editorCmd
 	m.savePanelState = st.savePanelState
 	m.savePanelPaths = st.savePanelPaths
 	m.runExecutables = st.runExecutables
@@ -246,33 +352,54 @@ func (m *model) buildSettingsBoxLayout(p *popup, maxScreenW int) ([]string, int,
 	if maxInner < 36 {
 		maxInner = max(24, maxScreenW-2)
 	}
-	innerW := 56
+	innerW := 62
 	if innerW > maxInner {
 		innerW = maxInner
 	}
 
-	const labelW = 30
-	fieldW := max(10, innerW-4-labelW-1)
+	const toolLabelW = 18
+	toolFieldW := max(10, innerW-4-toolLabelW-1)
+	const numLabelW = 30
+	numFieldW := max(10, innerW-4-numLabelW-1)
 
 	themeName := m.theme.Name
 	if st.themeIdx >= 0 && st.themeIdx < len(m.themes) {
 		themeName = m.themes[st.themeIdx].theme.Name
 	}
 
-	renderThemeRow := func() string {
-		lbl := fit("Theme:", labelW)
-		if st.focus == stFocusTheme {
+	renderSelectorRow := func(label, value string, labelW, fieldW int, focused bool) string {
+		lbl := fit(label, labelW)
+		if focused {
 			lbl = t.DialogTitle + lbl + base
 		}
-		selText := "< " + themeName + " >"
+		selText := "< " + value + " >"
 		if runewidth.StringWidth(selText) > fieldW {
 			selText = strings.TrimRight(fit(selText, fieldW), " ")
 		}
 		style := t.DialogInput
-		if st.focus == stFocusTheme {
+		if focused {
 			style = t.DialogBtnSel
 		}
 		return "  " + lbl + " " + style + fit(selText, fieldW) + base + "  "
+	}
+
+	renderToolPathRow := func(label string, buf []rune, enabled, focused bool) string {
+		lbl := fit(label, toolLabelW)
+		if focused {
+			lbl = t.DialogTitle + lbl + base
+		}
+		val := string(buf)
+		if !enabled {
+			if strings.TrimSpace(val) == "" {
+				val = "(using internal)"
+			}
+			return "  " + lbl + " " + fitLeft(val, toolFieldW) + "  "
+		}
+		if focused {
+			val += "_"
+		}
+		field := t.DialogInput + fitLeft(val, toolFieldW) + base
+		return "  " + lbl + " " + field + "  "
 	}
 
 	renderCheckbox := func(checked bool, label string, focused bool) string {
@@ -292,7 +419,7 @@ func (m *model) buildSettingsBoxLayout(p *popup, maxScreenW int) ([]string, int,
 	}
 
 	renderNumRow := func(label string, buf []rune, focused bool) string {
-		lbl := fit(label, labelW)
+		lbl := fit(label, numLabelW)
 		if focused {
 			lbl = t.DialogTitle + lbl + base
 		}
@@ -300,8 +427,17 @@ func (m *model) buildSettingsBoxLayout(p *popup, maxScreenW int) ([]string, int,
 		if focused {
 			val += "_"
 		}
-		field := t.DialogInput + fitLeft(val, fieldW) + base
+		field := t.DialogInput + fitLeft(val, numFieldW) + base
 		return "  " + lbl + " " + field + "  "
+	}
+
+	viewerModeLabel := "Internal"
+	if st.useExternalViewer {
+		viewerModeLabel = "External"
+	}
+	editorModeLabel := "Internal"
+	if st.useExternalEditor {
+		editorModeLabel = "External"
 	}
 
 	var lines []string
@@ -311,8 +447,13 @@ func (m *model) buildSettingsBoxLayout(p *popup, maxScreenW int) ([]string, int,
 		lines = append(lines, line)
 	}
 
+	addForm(stFocusTheme, renderSelectorRow("Theme:", themeName, toolLabelW, toolFieldW, st.focus == stFocusTheme))
+
 	lines = append(lines, "")
-	addForm(stFocusTheme, renderThemeRow())
+	addForm(stFocusViewerMode, renderSelectorRow("Viewer (F3):", viewerModeLabel, toolLabelW, toolFieldW, st.focus == stFocusViewerMode))
+	addForm(stFocusViewerCmd, renderToolPathRow("Viewer path/cmd:", st.viewerCmd, st.useExternalViewer, st.focus == stFocusViewerCmd))
+	addForm(stFocusEditorMode, renderSelectorRow("Editor (F4):", editorModeLabel, toolLabelW, toolFieldW, st.focus == stFocusEditorMode))
+	addForm(stFocusEditorCmd, renderToolPathRow("Editor path/cmd:", st.editorCmd, st.useExternalEditor, st.focus == stFocusEditorCmd))
 
 	lines = append(lines, "")
 	addForm(stFocusSaveState, renderCheckbox(st.savePanelState, "Save panel state (view, sort, attrs)", st.focus == stFocusSaveState))
@@ -371,12 +512,31 @@ func (m *model) handleSettingsMouse(msg tea.MouseMsg, w, h int) (tea.Model, tea.
 	if inInnerX {
 		for _, fr := range hit.formRows {
 			if boxRow == fr.boxRow {
-				st.focus = fr.focus
 				switch fr.focus {
 				case stFocusTheme:
+					st.focus = fr.focus
 					st.cycleTheme(len(m.themes), 1)
+				case stFocusViewerMode:
+					st.focus = fr.focus
+					st.useExternalViewer = !st.useExternalViewer
+					st.errMsg = ""
+				case stFocusViewerCmd:
+					st.useExternalViewer = true
+					st.focus = fr.focus
+					st.errMsg = ""
+				case stFocusEditorMode:
+					st.focus = fr.focus
+					st.useExternalEditor = !st.useExternalEditor
+					st.errMsg = ""
+				case stFocusEditorCmd:
+					st.useExternalEditor = true
+					st.focus = fr.focus
+					st.errMsg = ""
 				case stFocusSaveState, stFocusSavePaths, stFocusRunExec, stFocusFallbackOpen:
+					st.focus = fr.focus
 					st.toggleCheckbox(fr.focus)
+				default:
+					st.focus = fr.focus
 				}
 				return m, nil
 			}

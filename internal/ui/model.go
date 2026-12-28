@@ -60,6 +60,10 @@ type model struct {
 	savePanelPaths        bool   // persist & restore local panel directories (excluding remotes)
 	runExecutables        bool   // run local executable files (+x) on Enter/l (default true)
 	fallbackOSOpen        bool   // fall back to xdg-open / open for unmatched files (default false)
+	useExternalViewer     bool   // F3 launches externalViewer instead of internal viewer (default false)
+	externalViewer        string // path or command for external F3 viewer
+	useExternalEditor     bool   // F4 launches externalEditor instead of internal editor (default false)
+	externalEditor        string // path or command for external F4 editor
 	remoteArchivePromptMB *int   // MiB threshold before prompting on remote archives (nil = default 16)
 	localTarPromptMB      *int   // MiB threshold before prompting on local tar* archives (nil = default 128)
 
@@ -295,6 +299,12 @@ func (m *model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case remoteOpenReadyMsg:
 		return m.finishRemoteOpen(msg)
+
+	case remoteToolReadyMsg:
+		return m.finishRemoteToolDownload(msg)
+
+	case remoteEditUploadDoneMsg:
+		return m.finishRemoteEditUpload(msg)
 
 	case archivePasswordMsg:
 		if m.busy {

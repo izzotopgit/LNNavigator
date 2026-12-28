@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"unicode"
@@ -36,31 +37,41 @@ type cmdLineState struct {
 type shellExecKind int
 
 const (
-	shellExecCommand  shellExecKind = iota // bottom prompt command: $SHELL -c <cmd>
-	shellExecOutput                        // Ctrl+O output toggle (optionally chaining to subshell)
-	shellExecSubshell                      // direct interactive $SHELL subshell
-	shellExecBinary                        // direct local executable binary/script
+	shellExecCommand      shellExecKind = iota // bottom prompt command: $SHELL -c <cmd>
+	shellExecOutput                            // Ctrl+O output toggle (optionally chaining to subshell)
+	shellExecSubshell                          // direct interactive $SHELL subshell
+	shellExecBinary                            // direct local executable binary/script
+	shellExecExternalTool                      // external F3 viewer or F4 editor
 )
 
 // shellExecRequest describes a foreground terminal handoff.
 type shellExecRequest struct {
-	kind       shellExecKind
-	command    string
-	execPath   string // full path for shellExecBinary
-	workDir    string
-	env        []string
-	cleanupDir string // optional temp directory deleted when foreground app exits
+	kind        shellExecKind
+	command     string
+	argv        []string // direct argv for shellExecExternalTool
+	execPath    string   // full path for shellExecBinary
+	workDir     string
+	env         []string
+	cleanupDir  string           // optional temp directory deleted when foreground app exits
+	toolKind    string           // "viewer" or "editor" for shellExecExternalTool
+	toolName    string           // display name for status/error messages
+	reloadAssoc bool             // reload associations.json after external editor exits
+	remoteEdit  *remoteEditState // non-nil when editing a staged remote file
 }
 
 // shellExecDoneMsg is delivered to model.Update after tea.Exec restores
 // the Bubble Tea terminal.
 type shellExecDoneMsg struct {
-	kind       shellExecKind
-	command    string
-	exitCode   int
-	ranShell   bool // true when Ctrl+O output view chained into an interactive subshell
-	cleanupDir string
-	err        error
+	kind        shellExecKind
+	command     string
+	exitCode    int
+	ranShell    bool // true when Ctrl+O output view chained into an interactive subshell
+	cleanupDir  string
+	toolKind    string
+	toolName    string
+	reloadAssoc bool
+	remoteEdit  *remoteEditState
+	err         error
 }
 
 // localWorkDir returns the host filesystem directory where local shell
@@ -446,21 +457,80 @@ func (m *model) execShell(req shellExecRequest) tea.Cmd {
 	runner := &shellCommandRunner{req: req}
 	return tea.Exec(runner, func(err error) tea.Msg {
 		return shellExecDoneMsg{
-			kind:       req.kind,
-			command:    req.command,
-			exitCode:   runner.exitCode,
-			cleanupDir: req.cleanupDir,
-			err:        err,
+			kind:        req.kind,
+			command:     req.command,
+			exitCode:    runner.exitCode,
+			cleanupDir:  req.cleanupDir,
+			toolKind:    req.toolKind,
+			toolName:    req.toolName,
+			reloadAssoc: req.reloadAssoc,
+			remoteEdit:  req.remoteEdit,
+			err:         err,
 		}
 	})
 }
 
 // finishShellExec refreshes panels and restores mouse tracking after a
-// shell command, Ctrl+O output toggle, or interactive subshell returns.
+// shell command, external viewer/editor, Ctrl+O output toggle, or
+// interactive subshell returns.
 func (m *model) finishShellExec(msg shellExecDoneMsg) (tea.Model, tea.Cmd) {
 	if msg.cleanupDir != "" {
 		removeReadOnlyTree(msg.cleanupDir)
 	}
+
+	if msg.kind == shellExecExternalTool {
+		m.lastTitle = ""
+		label := msg.toolKind
+		if label == "" {
+			label = "viewer"
+		}
+		if msg.err != nil {
+			if msg.remoteEdit != nil && msg.remoteEdit.cleanupDir != "" {
+				removeReadOnlyTree(msg.remoteEdit.cleanupDir)
+			}
+			title := "External Viewer Error"
+			if label == "editor" {
+				title = "External Editor Error"
+			}
+			m.message = fmt.Sprintf("external %s failed: %s", label, msg.err.Error())
+			m.openErrorPopup(title, fmt.Sprintf("Failed to run external %s:\n%s\n\nCheck File -> Settings -> Edit settings...", label, msg.err.Error()))
+			return m, tea.EnableMouseCellMotion
+		}
+		if msg.remoteEdit != nil {
+			re := msg.remoteEdit
+			newHash, newSize, herr := hashLocalFile(re.tmpPath)
+			if herr != nil {
+				removeReadOnlyTree(re.cleanupDir)
+				m.message = "save failed: " + herr.Error()
+				m.openErrorPopup("Upload Error", fmt.Sprintf("Failed to read edited file %q:\n%s", re.name, herr.Error()))
+				return m, tea.EnableMouseCellMotion
+			}
+			if newHash != re.origHash {
+				uploadCmd := m.startRemoteEditUpload(re, newSize)
+				return m, tea.Batch(tea.EnableMouseCellMotion, uploadCmd)
+			}
+			removeReadOnlyTree(re.cleanupDir)
+			for _, p := range m.panels {
+				p.reload()
+				p.ensureVisible(m.listHeight())
+			}
+			m.message = "no changes to " + re.name
+			return m, tea.EnableMouseCellMotion
+		}
+		for _, p := range m.panels {
+			p.reload()
+			p.ensureVisible(m.listHeight())
+		}
+		if msg.reloadAssoc {
+			m.reloadAssociations(true)
+		} else if msg.exitCode != 0 {
+			m.message = fmt.Sprintf("external %s exited (%d)", label, msg.exitCode)
+		} else {
+			m.message = ""
+		}
+		return m, tea.EnableMouseCellMotion
+	}
+
 	if msg.kind != shellExecOutput || msg.ranShell {
 		for _, p := range m.panels {
 			p.reload()
@@ -1002,6 +1072,15 @@ func (c *shellCommandRunner) Run() error {
 	case shellExecBinary:
 		_, _ = fmt.Fprintf(out, "\n\x1b[1;36m%s\x1b[0m$ %s\n", c.req.workDir, c.req.command)
 		cmd = exec.Command(c.req.execPath)
+		cmd.Env = c.req.env
+	case shellExecExternalTool:
+		if len(c.req.argv) > 0 {
+			cmd = exec.Command(c.req.argv[0], c.req.argv[1:]...)
+		} else if runtime.GOOS == "windows" {
+			cmd = exec.Command("cmd", "/c", c.req.command)
+		} else {
+			cmd = exec.Command(sh, "-c", c.req.command)
+		}
 		cmd.Env = c.req.env
 	default:
 		_, _ = fmt.Fprintf(out, "\n\x1b[1;36m%s\x1b[0m$ %s\n", c.req.workDir, c.req.command)

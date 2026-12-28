@@ -50,6 +50,10 @@ type appConfig struct {
 	SavePanelPaths        *bool       `json:"save_panel_paths,omitempty"`
 	RunExecutables        *bool       `json:"run_executables,omitempty"`
 	FallbackOSOpen        *bool       `json:"fallback_os_open,omitempty"`
+	UseExternalViewer     *bool       `json:"use_external_viewer,omitempty"`
+	ExternalViewer        string      `json:"external_viewer,omitempty"`
+	UseExternalEditor     *bool       `json:"use_external_editor,omitempty"`
+	ExternalEditor        string      `json:"external_editor,omitempty"`
 	RemoteArchivePromptMB *int        `json:"remote_archive_prompt_mb,omitempty"`
 	LocalTarPromptMB      *int        `json:"local_tar_prompt_mb,omitempty"`
 }
@@ -191,6 +195,10 @@ func (m *model) currentAppConfig() appConfig {
 		SavePanelPaths:        boolPtr(m.savePanelPaths),
 		RunExecutables:        boolPtr(m.runExecutables),
 		FallbackOSOpen:        boolPtr(m.fallbackOSOpen),
+		UseExternalViewer:     boolPtr(m.useExternalViewer),
+		ExternalViewer:        strings.TrimSpace(m.externalViewer),
+		UseExternalEditor:     boolPtr(m.useExternalEditor),
+		ExternalEditor:        strings.TrimSpace(m.externalEditor),
 		RemoteArchivePromptMB: intPtr(m.effectiveRemoteArchivePromptMB()),
 	}
 	if m.localTarPromptMB != nil {
@@ -229,6 +237,18 @@ func (m *model) applyAppConfig(cfg appConfig, leftExplicit, rightExplicit bool) 
 	}
 	if cfg.FallbackOSOpen != nil {
 		m.fallbackOSOpen = *cfg.FallbackOSOpen
+	}
+	m.externalViewer = strings.TrimSpace(cfg.ExternalViewer)
+	if cfg.UseExternalViewer != nil {
+		m.useExternalViewer = *cfg.UseExternalViewer
+	} else if m.externalViewer != "" {
+		m.useExternalViewer = true
+	}
+	m.externalEditor = strings.TrimSpace(cfg.ExternalEditor)
+	if cfg.UseExternalEditor != nil {
+		m.useExternalEditor = *cfg.UseExternalEditor
+	} else if m.externalEditor != "" {
+		m.useExternalEditor = true
 	}
 
 	if m.savePanelPaths {
