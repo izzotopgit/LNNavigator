@@ -18,7 +18,7 @@ const (
 	stFocusEditorMode
 	stFocusEditorCmd
 	stFocusSaveState
-	stFocusSavePaths
+	stFocusAutoSaveExit
 	stFocusRunExec
 	stFocusFallbackOpen
 	stFocusRemoteArchMB
@@ -36,7 +36,7 @@ type settingsDialogState struct {
 	useExternalEditor bool
 	editorCmd         []rune
 	savePanelState    bool
-	savePanelPaths    bool
+	autoSaveOnExit    bool
 	runExecutables    bool
 	fallbackOSOpen    bool
 	remoteArchMB      []rune
@@ -60,7 +60,7 @@ func (m *model) openSettingsDialog() {
 		useExternalEditor: m.useExternalEditor,
 		editorCmd:         []rune(m.externalEditor),
 		savePanelState:    m.savePanelState,
-		savePanelPaths:    m.savePanelPaths,
+		autoSaveOnExit:    m.autoSaveOnExit,
 		runExecutables:    m.runExecutables,
 		fallbackOSOpen:    m.fallbackOSOpen,
 		remoteArchMB:      []rune(strconv.Itoa(m.effectiveRemoteArchivePromptMB())),
@@ -129,8 +129,8 @@ func (st *settingsDialogState) toggleCheckbox(focus int) {
 	switch focus {
 	case stFocusSaveState:
 		st.savePanelState = !st.savePanelState
-	case stFocusSavePaths:
-		st.savePanelPaths = !st.savePanelPaths
+	case stFocusAutoSaveExit:
+		st.autoSaveOnExit = !st.autoSaveOnExit
 	case stFocusRunExec:
 		st.runExecutables = !st.runExecutables
 	case stFocusFallbackOpen:
@@ -218,7 +218,7 @@ func (m *model) settingsKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
-	case stFocusSaveState, stFocusSavePaths, stFocusRunExec, stFocusFallbackOpen:
+	case stFocusSaveState, stFocusAutoSaveExit, stFocusRunExec, stFocusFallbackOpen:
 		switch s {
 		case " ", "left", "right":
 			st.toggleCheckbox(st.focus)
@@ -325,7 +325,7 @@ func (m *model) commitSettings(st *settingsDialogState) (tea.Model, tea.Cmd) {
 	m.useExternalEditor = st.useExternalEditor
 	m.externalEditor = editorCmd
 	m.savePanelState = st.savePanelState
-	m.savePanelPaths = st.savePanelPaths
+	m.autoSaveOnExit = st.autoSaveOnExit
 	m.runExecutables = st.runExecutables
 	m.fallbackOSOpen = st.fallbackOSOpen
 	m.remoteArchivePromptMB = intPtr(remoteMB)
@@ -456,8 +456,8 @@ func (m *model) buildSettingsBoxLayout(p *popup, maxScreenW int) ([]string, int,
 	addForm(stFocusEditorCmd, renderToolPathRow("Editor path/cmd:", st.editorCmd, st.useExternalEditor, st.focus == stFocusEditorCmd))
 
 	lines = append(lines, "")
-	addForm(stFocusSaveState, renderCheckbox(st.savePanelState, "Save panel state (view, sort, attrs)", st.focus == stFocusSaveState))
-	addForm(stFocusSavePaths, renderCheckbox(st.savePanelPaths, "Save local panel paths (no remotes)", st.focus == stFocusSavePaths))
+	addForm(stFocusSaveState, renderCheckbox(st.savePanelState, "Save panel state (paths, view, sort, attrs)", st.focus == stFocusSaveState))
+	addForm(stFocusAutoSaveExit, renderCheckbox(st.autoSaveOnExit, "Auto-save state on exit", st.focus == stFocusAutoSaveExit))
 	addForm(stFocusRunExec, renderCheckbox(st.runExecutables, "Run executable files on Enter", st.focus == stFocusRunExec))
 	addForm(stFocusFallbackOpen, renderCheckbox(st.fallbackOSOpen, "Fallback to OS opener (xdg-open/open)", st.focus == stFocusFallbackOpen))
 
@@ -532,7 +532,7 @@ func (m *model) handleSettingsMouse(msg tea.MouseMsg, w, h int) (tea.Model, tea.
 					st.useExternalEditor = true
 					st.focus = fr.focus
 					st.errMsg = ""
-				case stFocusSaveState, stFocusSavePaths, stFocusRunExec, stFocusFallbackOpen:
+				case stFocusSaveState, stFocusAutoSaveExit, stFocusRunExec, stFocusFallbackOpen:
 					st.focus = fr.focus
 					st.toggleCheckbox(fr.focus)
 				default:

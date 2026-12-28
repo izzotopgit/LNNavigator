@@ -47,7 +47,7 @@ type appConfig struct {
 	Left                  panelConfig `json:"left,omitempty"`
 	Right                 panelConfig `json:"right,omitempty"`
 	SavePanelState        *bool       `json:"save_panel_state,omitempty"`
-	SavePanelPaths        *bool       `json:"save_panel_paths,omitempty"`
+	AutoSaveOnExit        *bool       `json:"auto_save_on_exit,omitempty"`
 	RunExecutables        *bool       `json:"run_executables,omitempty"`
 	FallbackOSOpen        *bool       `json:"fallback_os_open,omitempty"`
 	UseExternalViewer     *bool       `json:"use_external_viewer,omitempty"`
@@ -181,9 +181,9 @@ func (m *model) currentAppConfig() appConfig {
 			pc.ViewMode = formatViewModeConfig(p.viewMode)
 			pc.SortMode = formatSortModeConfig(p.sortMode)
 			pc.ShowAttr = boolPtr(p.showAttr)
-		}
-		if m.savePanelPaths && !p.isRemote() && !p.isVirtualBrowser() && p.path != "" {
-			pc.Path = p.path
+			if !p.isRemote() && !p.isVirtualBrowser() && p.path != "" {
+				pc.Path = p.path
+			}
 		}
 		return pc
 	}
@@ -192,7 +192,7 @@ func (m *model) currentAppConfig() appConfig {
 		Left:                  capture(m.panels[0]),
 		Right:                 capture(m.panels[1]),
 		SavePanelState:        boolPtr(m.savePanelState),
-		SavePanelPaths:        boolPtr(m.savePanelPaths),
+		AutoSaveOnExit:        boolPtr(m.autoSaveOnExit),
 		RunExecutables:        boolPtr(m.runExecutables),
 		FallbackOSOpen:        boolPtr(m.fallbackOSOpen),
 		UseExternalViewer:     boolPtr(m.useExternalViewer),
@@ -223,14 +223,15 @@ func applyPanelConfig(p *panel, pc panelConfig, listH int) {
 	p.ensureVisible(listH)
 }
 
-// applyAppConfig applies saved settings, theme, and optional panel
-// paths/state, returning a non-fatal warning if the saved theme is missing.
+// applyAppConfig applies saved settings, theme, and (when save_panel_state is
+// enabled) panel local paths, view mode, sort mode, and attributes column,
+// returning a non-fatal warning if the saved theme is missing.
 func (m *model) applyAppConfig(cfg appConfig, leftExplicit, rightExplicit bool) string {
 	if cfg.SavePanelState != nil {
 		m.savePanelState = *cfg.SavePanelState
 	}
-	if cfg.SavePanelPaths != nil {
-		m.savePanelPaths = *cfg.SavePanelPaths
+	if cfg.AutoSaveOnExit != nil {
+		m.autoSaveOnExit = *cfg.AutoSaveOnExit
 	}
 	if cfg.RunExecutables != nil {
 		m.runExecutables = *cfg.RunExecutables
@@ -251,17 +252,14 @@ func (m *model) applyAppConfig(cfg appConfig, leftExplicit, rightExplicit bool) 
 		m.useExternalEditor = true
 	}
 
-	if m.savePanelPaths {
+	lh := m.listHeight()
+	if m.savePanelState {
 		if !leftExplicit && isExistingDir(cfg.Left.Path) {
 			m.panels[0] = newPanel(cfg.Left.Path)
 		}
 		if !rightExplicit && isExistingDir(cfg.Right.Path) {
 			m.panels[1] = newPanel(cfg.Right.Path)
 		}
-	}
-
-	lh := m.listHeight()
-	if m.savePanelState {
 		applyPanelConfig(m.panels[0], cfg.Left, lh)
 		applyPanelConfig(m.panels[1], cfg.Right, lh)
 	}
@@ -333,16 +331,15 @@ func (m *model) saveSettings() {
 		m.openErrorPopup("Config Error", "Failed to save settings:\n"+err.Error())
 		return
 	}
-	m.hasSavedConfig = true
 	m.message = "saved settings: " + path
 }
 
-// prepareQuit auto-saves panel state/local paths when configured,
-// closes remote sessions and staged temp files, and marks the model quitting.
-// Saving happens before closeAllRemotes so remote panels stay identifiable
-// and are excluded from saved paths.
+// prepareQuit auto-saves settings and panel state when autoSaveOnExit is
+// enabled, closes remote sessions and staged temp files, and marks the model
+// quitting. Saving happens before closeAllRemotes so remote panels stay
+// identifiable and are excluded from saved paths.
 func (m *model) prepareQuit() {
-	if m.configDir != "" && m.hasSavedConfig && (m.savePanelState || m.savePanelPaths) {
+	if m.configDir != "" && m.autoSaveOnExit {
 		_, _ = saveAppConfig(m.configDir, m.currentAppConfig())
 	}
 	m.closeAllRemotes()

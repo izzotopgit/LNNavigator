@@ -364,19 +364,19 @@ func TestSettingsDialogPersistencePanelPathsAndRemoteExclusion(t *testing.T) {
 		}
 	}
 	plain := stripSGR(view)
-	for _, want := range []string{"Settings", "Theme:", "Save panel state", "Save local panel paths", "Run executable files", "Fallback to OS opener", "Save", "Cancel"} {
+	for _, want := range []string{"Settings", "Theme:", "Save panel state (paths, view, sort, attrs)", "Auto-save state on exit", "Run executable files", "Fallback to OS opener", "Save", "Cancel"} {
 		if !strings.Contains(plain, want) {
 			t.Errorf("Settings dialog missing %q:\n%s", want, plain)
 		}
 	}
 
-	// Cycle theme to Classic Blue, enable Save local panel paths & Fallback to OS opener, disable Run executables.
+	// Cycle theme to Classic Blue, keep Save panel state & Auto-save on exit true,
+	// disable Run executables, enable Fallback to OS opener.
 	drive(m, tea.KeyMsg{Type: tea.KeyRight}) // Theme -> Classic Blue
 	drive(m, tea.KeyMsg{Type: tea.KeyDown})  // Viewer (F3) (keep Internal)
 	drive(m, tea.KeyMsg{Type: tea.KeyDown})  // Editor (F4) (keep Internal)
 	drive(m, tea.KeyMsg{Type: tea.KeyDown})  // Save panel state (keep true)
-	drive(m, tea.KeyMsg{Type: tea.KeyDown})  // Save local panel paths
-	drive(m, keyRune(' '))                   // -> true
+	drive(m, tea.KeyMsg{Type: tea.KeyDown})  // Auto-save state on exit (keep true)
 	drive(m, tea.KeyMsg{Type: tea.KeyDown})  // Run executable files
 	drive(m, keyRune(' '))                   // -> false
 	drive(m, tea.KeyMsg{Type: tea.KeyDown})  // Fallback to OS opener
@@ -386,9 +386,9 @@ func TestSettingsDialogPersistencePanelPathsAndRemoteExclusion(t *testing.T) {
 	if m.pop != nil {
 		t.Fatalf("Settings dialog should close after Save")
 	}
-	if m.theme.Name != "Classic Blue" || !m.savePanelPaths || m.runExecutables || !m.fallbackOSOpen {
-		t.Fatalf("settings after Save = (theme=%q savePaths=%v runExec=%v osOpen=%v)",
-			m.theme.Name, m.savePanelPaths, m.runExecutables, m.fallbackOSOpen)
+	if m.theme.Name != "Classic Blue" || !m.savePanelState || !m.autoSaveOnExit || m.runExecutables || !m.fallbackOSOpen {
+		t.Fatalf("settings after Save = (theme=%q saveState=%v autoSave=%v runExec=%v osOpen=%v)",
+			m.theme.Name, m.savePanelState, m.autoSaveOnExit, m.runExecutables, m.fallbackOSOpen)
 	}
 
 	// Fresh launch without CLI args restores saved left/right local paths and settings!
@@ -397,9 +397,9 @@ func TestSettingsDialogPersistencePanelPathsAndRemoteExclusion(t *testing.T) {
 		t.Fatalf("restored panel paths = (%q, %q), want (%q, %q)",
 			m2.panels[0].path, m2.panels[1].path, leftDir, rightDir)
 	}
-	if m2.runExecutables || !m2.fallbackOSOpen || !m2.savePanelPaths {
-		t.Fatalf("restored flags = (runExec=%v osOpen=%v savePaths=%v)",
-			m2.runExecutables, m2.fallbackOSOpen, m2.savePanelPaths)
+	if m2.runExecutables || !m2.fallbackOSOpen || !m2.savePanelState || !m2.autoSaveOnExit {
+		t.Fatalf("restored flags = (runExec=%v osOpen=%v saveState=%v autoSave=%v)",
+			m2.runExecutables, m2.fallbackOSOpen, m2.savePanelState, m2.autoSaveOnExit)
 	}
 
 	// Explicit CLI directory arguments override saved panel paths.
@@ -412,6 +412,22 @@ func TestSettingsDialogPersistencePanelPathsAndRemoteExclusion(t *testing.T) {
 	if mCLI.panels[0].path != cliDir || mCLI.panels[1].path != cliDir {
 		t.Fatalf("CLI dirs overridden by saved paths: (%q, %q), want %q",
 			mCLI.panels[0].path, mCLI.panels[1].path, cliDir)
+	}
+
+	// First-run auto-save on exit works out of the box (without manual Save settings).
+	firstCfgDir := t.TempDir()
+	mFirst := NewModelWithOptions(leftDir, rightDir, LaunchOptions{ConfigDir: firstCfgDir}).(*model)
+	mFirst.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	mFirst.panels[0].viewMode = viewDetailedExt
+	mFirst.panels[1].sortMode = sortBySize
+	drive(mFirst, keyType(tea.KeyF10))
+	mReopen := NewModelWithOptions(defaultDir, defaultDir, LaunchOptions{ConfigDir: firstCfgDir}).(*model)
+	if mReopen.panels[0].path != leftDir || mReopen.panels[1].path != rightDir ||
+		mReopen.panels[0].viewMode != viewDetailedExt || mReopen.panels[1].sortMode != sortBySize {
+		t.Fatalf("first-run auto-save restore = (L:%q/%d R:%q/%d), want (%q/%d %q/%d)",
+			mReopen.panels[0].path, mReopen.panels[0].viewMode,
+			mReopen.panels[1].path, mReopen.panels[1].sortMode,
+			leftDir, viewDetailedExt, rightDir, sortBySize)
 	}
 
 	// Remote panels must be excluded from saved panel paths on quit/save!
@@ -435,24 +451,45 @@ func TestSettingsDialogPersistencePanelPathsAndRemoteExclusion(t *testing.T) {
 			m3.panels[0].path, defaultDir)
 	}
 
-	// Mouse click in Settings dialog toggles checkbox and saves cleanly.
+	// Disabling Auto-save state on exit prevents F10 from overwriting saved state.
+	otherDir := t.TempDir()
 	m3.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
 	m3.openSettingsDialog()
-	_, _, hit := m3.buildSettingsBoxLayout(m3.pop, 80)
+	drive(m3, tea.KeyMsg{Type: tea.KeyDown}) // Viewer
+	drive(m3, tea.KeyMsg{Type: tea.KeyDown}) // Editor
+	drive(m3, tea.KeyMsg{Type: tea.KeyDown}) // Save panel state
+	drive(m3, tea.KeyMsg{Type: tea.KeyDown}) // Auto-save state on exit
+	drive(m3, keyRune(' '))                  // -> false
+	drive(m3, tea.KeyMsg{Type: tea.KeyEnter})
+	if m3.autoSaveOnExit {
+		t.Fatal("expected autoSaveOnExit to be false after toggling off in Settings")
+	}
+	m3.panels[1] = newPanel(otherDir)
+	m3.panels[1].viewMode = viewDetailed
+	drive(m3, keyType(tea.KeyF10)) // must NOT overwrite config.json!
+	m4 := NewModelWithOptions(defaultDir, defaultDir, LaunchOptions{ConfigDir: cfgDir}).(*model)
+	if m4.panels[1].path != rightDir || m4.panels[1].viewMode != viewBrief {
+		t.Fatalf("autoSaveOnExit=false still overwrote saved state: got (%q, %d), want (%q, brief)",
+			m4.panels[1].path, m4.panels[1].viewMode, rightDir)
+	}
+
+	// Mouse click in Settings dialog toggles checkbox and closes cleanly on Esc.
+	m4.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	m4.openSettingsDialog()
+	_, _, hit := m4.buildSettingsBoxLayout(m4.pop, 80)
 	top := max(0, (24-hit.outerH)/2)
 	left := max(0, (80-hit.outerW)/2)
 	for _, fr := range hit.formRows {
 		if fr.focus == stFocusRunExec {
-			drive(m3, mouseClick(left+4, top+fr.boxRow))
+			drive(m4, mouseClick(left+4, top+fr.boxRow))
 			break
 		}
 	}
-	if !m3.pop.st.runExecutables {
+	if !m4.pop.st.runExecutables {
 		t.Fatal("clicking Run executable files row did not toggle checkbox")
 	}
-	// Click Cancel button (second button).
-	drive(m3, keyType(tea.KeyEsc))
-	if m3.pop != nil {
+	drive(m4, keyType(tea.KeyEsc))
+	if m4.pop != nil {
 		t.Fatal("Esc did not close Settings dialog")
 	}
 }

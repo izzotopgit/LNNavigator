@@ -55,9 +55,8 @@ type model struct {
 	configDir             string // user config dir (~/.config/lnn); empty on bare NewModel
 	homeDir               string // user home dir for "~" window title shortening
 	lastTitle             string // last terminal window title emitted via OSC 2
-	hasSavedConfig        bool   // true once config.json was loaded or saved in this session
-	savePanelState        bool   // persist & restore panel view/sort/attr preferences (default true)
-	savePanelPaths        bool   // persist & restore local panel directories (excluding remotes)
+	savePanelState        bool   // persist & restore local panel paths, view, sort, and attrs (default true)
+	autoSaveOnExit        bool   // automatically save state to config.json on quit (default true)
 	runExecutables        bool   // run local executable files (+x) on Enter/l (default true)
 	fallbackOSOpen        bool   // fall back to xdg-open / open for unmatched files (default false)
 	useExternalViewer     bool   // F3 launches externalViewer instead of internal viewer (default false)
@@ -174,6 +173,7 @@ func NewModelWithDirs(leftDir, rightDir string) tea.Model {
 		themeIdx:         0,
 		homeDir:          home,
 		savePanelState:   true,
+		autoSaveOnExit:   true,
 		runExecutables:   true,
 		now:              time.Now,
 		opClearTagsPanel: -1,
@@ -196,7 +196,6 @@ func NewModelWithOptions(leftDir, rightDir string, opts LaunchOptions) tea.Model
 	if cfg, ok, err := loadAppConfig(cfgDir); err != nil {
 		m.message = "config error: " + err.Error()
 	} else if ok {
-		m.hasSavedConfig = true
 		if warn := m.applyAppConfig(cfg, opts.LeftDirExplicit, opts.RightDirExplicit); warn != "" {
 			m.message = warn
 		}

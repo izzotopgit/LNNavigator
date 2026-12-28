@@ -11,7 +11,8 @@ An orthodox file manager for the terminal inspired by DOS Navigator
   bar with clock, double-line frames, scrollbars, per-panel footers, and
   floating Turbo Vision dialogs with drop shadows.
 - **Persistent settings & file associations** — Configure theme, internal or
-  external viewer (`F3`) and editor (`F4`), panel state/local path restore,
+  external viewer (`F3`) and editor (`F4`), panel state persistence (local
+  panel paths, view, sort, attrs — excluding remotes), auto-save on exit,
   executable launch, OS opener fallback, and archive thresholds via
   `F9 -> File -> Settings -> Edit settings...` (`~/.config/lnn/config.json`),
   and customize extension rules in `~/.config/lnn/associations.json`.
