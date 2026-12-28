@@ -55,8 +55,18 @@ type model struct {
 	configDir             string // user config dir (~/.config/lnn); empty on bare NewModel
 	homeDir               string // user home dir for "~" window title shortening
 	lastTitle             string // last terminal window title emitted via OSC 2
+	hasSavedConfig        bool   // true once config.json was loaded or saved in this session
+	savePanelState        bool   // persist & restore panel view/sort/attr preferences (default true)
+	savePanelPaths        bool   // persist & restore local panel directories (excluding remotes)
+	runExecutables        bool   // run local executable files (+x) on Enter/l (default true)
+	fallbackOSOpen        bool   // fall back to xdg-open / open for unmatched files (default false)
 	remoteArchivePromptMB *int   // MiB threshold before prompting on remote archives (nil = default 16)
 	localTarPromptMB      *int   // MiB threshold before prompting on local tar* archives (nil = default 128)
+
+	associations []associationRule
+	assocLaunch  func(req assocLaunchRequest) error // injectable detached launcher for tests
+	openTempDir  string                             // session temp dir for read-only remote/archive opens
+	openTempSeq  int                                // monotonic counter for unique temp subdirs
 
 	themes   []loadedTheme
 	theme    Theme
@@ -159,13 +169,16 @@ func NewModelWithDirs(leftDir, rightDir string) tea.Model {
 		theme:            themes[0].theme,
 		themeIdx:         0,
 		homeDir:          home,
+		savePanelState:   true,
+		runExecutables:   true,
 		now:              time.Now,
 		opClearTagsPanel: -1,
 	}
 }
 
-// NewModelWithOptions builds the initial model and loads external themes
-// and persisted settings from opts.ConfigDir (defaulting to ~/.config/lnn).
+// NewModelWithOptions builds the initial model and loads external themes,
+// file associations, and persisted settings from opts.ConfigDir (defaulting
+// to ~/.config/lnn).
 func NewModelWithOptions(leftDir, rightDir string, opts LaunchOptions) tea.Model {
 	m := NewModelWithDirs(leftDir, rightDir).(*model)
 	cfgDir := strings.TrimSpace(opts.ConfigDir)
@@ -174,11 +187,13 @@ func NewModelWithOptions(leftDir, rightDir string, opts LaunchOptions) tea.Model
 	}
 	m.configDir = cfgDir
 	m.reloadThemes(false)
+	m.reloadAssociations(false)
 
 	if cfg, ok, err := loadAppConfig(cfgDir); err != nil {
 		m.message = "config error: " + err.Error()
 	} else if ok {
-		if warn := m.applyAppConfig(cfg); warn != "" {
+		m.hasSavedConfig = true
+		if warn := m.applyAppConfig(cfg, opts.LeftDirExplicit, opts.RightDirExplicit); warn != "" {
 			m.message = warn
 		}
 	}
@@ -277,6 +292,9 @@ func (m *model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case archiveOpenDoneMsg:
 		return m.finishArchiveOpen(msg)
+
+	case remoteOpenReadyMsg:
+		return m.finishRemoteOpen(msg)
 
 	case archivePasswordMsg:
 		if m.busy {
@@ -384,8 +402,7 @@ func (m *model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				m.cancelOp()
 			case "q", "f10", "ctrl+c":
 				m.cancelOp()
-				m.closeAllRemotes()
-				m.quitting = true
+				m.prepareQuit()
 				return m, tea.Quit
 			}
 			return m, nil
@@ -409,8 +426,7 @@ func (m *model) update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		switch msg.String() {
 		case "q", "esc", "f10", "ctrl+c":
-			m.closeAllRemotes()
-			m.quitting = true
+			m.prepareQuit()
 			return m, tea.Quit
 
 		case "tab":
@@ -630,10 +646,14 @@ func (m *model) activateSelected(openFileInViewer bool) (tea.Model, tea.Cmd) {
 	} else if np != "" {
 		m.message = ""
 	} else if p.cursor < len(p.entries) {
+		e := p.entries[p.cursor]
+		if !e.isParent && !e.isDir {
+			return m.activateRegularFile(p, e, openFileInViewer)
+		}
 		if openFileInViewer {
 			return m.openViewer(false)
 		}
-		m.message = "not a directory: " + p.entries[p.cursor].name
+		m.message = "not a directory: " + e.name
 	}
 	return m, nil
 }

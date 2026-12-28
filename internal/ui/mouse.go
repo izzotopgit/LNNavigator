@@ -447,8 +447,7 @@ func (m *model) triggerMainKeyBar(slot int) (tea.Model, tea.Cmd) {
 	case 8:
 		m.openMenu(0)
 	case 9:
-		m.closeAllRemotes()
-		m.quitting = true
+		m.prepareQuit()
 		return m, tea.Quit
 	}
 	return m, nil
@@ -594,6 +593,8 @@ func (m *model) popupMouse(msg tea.MouseMsg, w, h int) (tea.Model, tea.Cmd) {
 		return m.s3QuickConnectMouse(msg, p, w, h)
 	case popFind:
 		return m.findMouse(msg, p, w, h)
+	case popSettings:
+		return m.handleSettingsMouse(msg, w, h)
 	}
 
 	if msg.Action != tea.MouseActionPress || msg.Button != tea.MouseButtonLeft {

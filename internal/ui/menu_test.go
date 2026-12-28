@@ -87,22 +87,21 @@ func TestMenuExecutesPanelOpsAndOptions(t *testing.T) {
 		t.Fatalf("viewMode = %d, want viewBrief", m.panels[0].viewMode)
 	}
 
-	// 2) F9 -> Left (wraps to Help) -> Left (Options) -> Down -> Enter selects Classic Blue theme.
+	// 2) F9 -> Left wraps to Help (barIdx 4); File -> Settings submenu shows Classic Gray checkmark and switches to Classic Blue.
 	drive(m, keyType(tea.KeyF9))
 	drive(m, tea.KeyMsg{Type: tea.KeyLeft})
-	if m.menu.barIdx != 5 || menuGroups[m.menu.barIdx].title != "Help" {
-		t.Fatalf("after left from File barIdx = %d, want 5 (Help)", m.menu.barIdx)
+	if m.menu.barIdx != 4 || menuGroups[m.menu.barIdx].title != "Help" {
+		t.Fatalf("after left from File barIdx = %d, want 4 (Help)", m.menu.barIdx)
 	}
-	drive(m, tea.KeyMsg{Type: tea.KeyLeft})
-	if m.menu.barIdx != 4 {
-		t.Fatalf("after second left barIdx = %d, want 4 (Options)", m.menu.barIdx)
+	drive(m, tea.KeyMsg{Type: tea.KeyRight}) // back to File
+	drive(m, keyRune('t'))                   // open Settings submenu
+	if m.menu == nil || !m.menu.subOpen {
+		t.Fatal("expected File -> Settings submenu to open")
 	}
-	// Check active theme checkmark appears on Classic Gray.
 	if !strings.Contains(stripSGR(m.View()), "• Theme: Classic Gray") {
-		t.Fatalf("Options menu missing checkmark on Classic Gray:\n%s", stripSGR(m.View()))
+		t.Fatalf("Settings submenu missing checkmark on Classic Gray:\n%s", stripSGR(m.View()))
 	}
-	drive(m, tea.KeyMsg{Type: tea.KeyDown})
-	drive(m, tea.KeyMsg{Type: tea.KeyEnter})
+	drive(m, keyRune('b')) // Theme: Classic Blue
 	if m.theme.Name != "Classic Blue" {
 		t.Fatalf("theme = %q, want Classic Blue", m.theme.Name)
 	}

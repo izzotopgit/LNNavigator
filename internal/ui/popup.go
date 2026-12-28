@@ -29,6 +29,7 @@ const (
 	popS3Creds                // DN S3 Credentials dialog (AccessKey/SecretKey + Save to OS Keyring)
 	popS3QuickConnect         // DN Quick Connect (S3) dialog
 	popFind                   // DN Alt+F7 Find File criteria form & live results dialog
+	popSettings               // DN File -> Settings -> Edit settings dialog
 )
 
 // Focus sections inside popCopyMove.
@@ -103,6 +104,7 @@ type popup struct {
 	s3c           *s3CredsState         // state for popS3Creds
 	s3qc          *s3QuickConnectState  // state for popS3QuickConnect
 	find          *findDialogState      // state for popFind
+	st            *settingsDialogState  // state for popSettings
 }
 
 // pendingOp describes the file or connection operation a popup confirms.
@@ -152,8 +154,7 @@ func (m *model) popupKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	s := msg.String()
 	if s == "ctrl+c" {
 		_, _ = m.cancelPopup()
-		m.closeAllRemotes()
-		m.quitting = true
+		m.prepareQuit()
 		return m, tea.Quit
 	}
 	if p.kind == popQuickConnect {
@@ -179,6 +180,9 @@ func (m *model) popupKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 	if p.kind == popFind {
 		return m.findKey(msg)
+	}
+	if p.kind == popSettings {
+		return m.settingsKey(msg)
 	}
 	if s == "esc" {
 		return m.cancelPopup()
@@ -839,7 +843,7 @@ func (m *model) openHelpPopup() {
 		body: []string{
 			"Tab            Switch panel",
 			"Up/Dn, j/k     Move cursor       g/G  First/Last",
-			"Enter, l       Open dir/archive  h/BS Parent / exit arc",
+			"Enter, l       Open/run file/dir h/BS Parent / exit arc",
 			"[ / ]          History back/fwd  Alt+ch Quick find",
 			"F2, s          Cycle sort        v    Cycle panel view",
 			"a              Toggle Attr col   F9   Menu (SSH/FTP/S3/Cloud)",
@@ -1021,6 +1025,9 @@ func (m *model) buildPopupBox(maxScreenW int) ([]string, int) {
 		}
 		if m.pop.kind == popFind && m.pop.find != nil {
 			return m.buildFindBox(m.pop, maxScreenW)
+		}
+		if m.pop.kind == popSettings && m.pop.st != nil {
+			return m.buildSettingsBox(m.pop, maxScreenW)
 		}
 		return m.buildDialogPopup(m.pop, maxScreenW)
 	}

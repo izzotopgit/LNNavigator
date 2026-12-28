@@ -201,26 +201,25 @@ func TestConfigRoundTripAndStartupApply(t *testing.T) {
 	m.setViewMode(viewDetailedExt)
 	m.setSortMode(sortByDate)
 
-	// Switch to custom Forest theme via Options -> Themes submenu.
+	// Switch to custom Forest theme via File -> Settings submenu.
 	drive(m, keyType(tea.KeyF9))
-	drive(m, tea.KeyMsg{Type: tea.KeyLeft}) // Help
-	drive(m, tea.KeyMsg{Type: tea.KeyLeft}) // Options
-	drive(m, keyRune('t'))                  // open Themes submenu
+	drive(m, keyRune('t')) // open File -> Settings submenu
 	if m.menu == nil || !m.menu.subOpen {
-		t.Fatalf("expected Options -> Themes submenu to open")
+		t.Fatalf("expected File -> Settings submenu to open")
 	}
-	drive(m, tea.KeyMsg{Type: tea.KeyDown}) // Classic Blue
-	drive(m, tea.KeyMsg{Type: tea.KeyDown}) // Forest
+	// Submenu: 0=Edit settings, 1=Edit assoc, 2=Save, 3=sep, 4=Classic Gray, 5=Classic Blue, 6=Forest.
+	for range 5 {
+		drive(m, tea.KeyMsg{Type: tea.KeyDown})
+	}
 	drive(m, tea.KeyMsg{Type: tea.KeyEnter})
 	if m.theme.Name != "Forest" {
 		t.Fatalf("active theme = %q, want Forest", m.theme.Name)
 	}
 
-	// Save settings via F9 -> Options -> hotkey 's'.
+	// Save settings via F9 -> File -> Settings -> hotkey 'w' (Save settings).
 	drive(m, keyType(tea.KeyF9))
-	drive(m, tea.KeyMsg{Type: tea.KeyLeft}) // Help
-	drive(m, tea.KeyMsg{Type: tea.KeyLeft}) // Options
-	drive(m, keyRune('s'))                  // Save settings
+	drive(m, keyRune('t'))
+	drive(m, keyRune('w'))
 
 	cfgPath := filepath.Join(cfgDir, appConfigFileName)
 	info, err := os.Stat(cfgPath)
@@ -316,11 +315,10 @@ func TestExportThemeAndLiveReloadViaMenu(t *testing.T) {
 	m := NewModelWithOptions(dir, dir, LaunchOptions{ConfigDir: cfgDir}).(*model)
 	m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
 
-	// Open F9 -> Options -> Export theme... ('e').
+	// Open F9 -> File -> Settings -> Export theme... ('e').
 	drive(m, keyType(tea.KeyF9))
-	drive(m, tea.KeyMsg{Type: tea.KeyLeft}) // Help
-	drive(m, tea.KeyMsg{Type: tea.KeyLeft}) // Options
-	drive(m, keyRune('e'))
+	drive(m, keyRune('t')) // Settings submenu
+	drive(m, keyRune('e')) // Export theme...
 	if m.pop == nil || m.pop.kind != popInput || m.pop.title != "Export Theme" {
 		t.Fatalf("expected Export Theme input popup, got %+v", m.pop)
 	}
@@ -342,22 +340,20 @@ func TestExportThemeAndLiveReloadViaMenu(t *testing.T) {
 		t.Fatalf("active theme after export = %q, want Amber Test", m.theme.Name)
 	}
 
-	// Modify the exported theme on disk and trigger F9 -> Options -> Themes -> Reload ('r').
+	// Modify the exported theme on disk and trigger F9 -> File -> Settings -> Reload themes ('r').
 	edited := `{"name": "Amber Test", "colors": {"panel_bg": "#201800"}}`
 	if err := os.WriteFile(exported, []byte(edited), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	drive(m, keyType(tea.KeyF9))
-	drive(m, tea.KeyMsg{Type: tea.KeyLeft}) // Help
-	drive(m, tea.KeyMsg{Type: tea.KeyLeft}) // Options
-	drive(m, keyRune('t'))                  // Themes submenu
-	drive(m, keyRune('r'))                  // Reload themes
+	drive(m, keyRune('t')) // Settings submenu
+	drive(m, keyRune('r')) // Reload themes
 	if m.theme.PanelBG != "\x1b[48;2;32;24;0m" {
 		t.Fatalf("after Reload themes PanelBG = %q, want truecolor #201800", m.theme.PanelBG)
 	}
 }
 
-func TestOptionsThemesSubmenuLayout80x24(t *testing.T) {
+func TestSettingsSubmenuLayout80x24(t *testing.T) {
 	dir := t.TempDir()
 	cfgDir := t.TempDir()
 	themesDir := filepath.Join(cfgDir, themesSubdirName)
@@ -373,9 +369,7 @@ func TestOptionsThemesSubmenuLayout80x24(t *testing.T) {
 	m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
 
 	drive(m, keyType(tea.KeyF9))
-	drive(m, tea.KeyMsg{Type: tea.KeyLeft}) // Help
-	drive(m, tea.KeyMsg{Type: tea.KeyLeft}) // Options
-	drive(m, keyRune('t'))                  // Themes submenu
+	drive(m, keyRune('t')) // File -> Settings submenu
 
 	view := m.View()
 	lines := strings.Split(view, "\n")
@@ -388,7 +382,7 @@ func TestOptionsThemesSubmenuLayout80x24(t *testing.T) {
 		}
 	}
 	plain := stripSGR(view)
-	for _, want := range []string{"Save settings", "Export theme...", "Solarized", "Reload themes"} {
+	for _, want := range []string{"Edit settings...", "Edit associations...", "Save settings", "Solarized", "Export theme...", "Reload themes"} {
 		if !strings.Contains(plain, want) {
 			t.Errorf("view missing %q:\n%s", want, plain)
 		}
