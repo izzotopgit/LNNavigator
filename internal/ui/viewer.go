@@ -107,6 +107,9 @@ func (m *model) openViewer(rw bool) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		innerPath := joinInner(p.archDir, e.name)
+		if m.effectiveExternalViewer() != "" {
+			return m.openExternalToolForArchive(p.archive, innerPath, e.size, e.mode, 0, nil, "", false)
+		}
 		if err := m.openViewerArchiveEntry(p.archive, innerPath, e.size, e.mode, 0); err != nil {
 			if isArchivePasswordError(err) {
 				m.promptArchiveViewPassword(p.archive, innerPath, e.size, e.mode, 0, nil, "", false, errors.Is(err, errArchiveWrongPassword))
@@ -120,6 +123,9 @@ func (m *model) openViewer(rw bool) (tea.Model, tea.Cmd) {
 
 	fsys := p.fs()
 	filePath := fsys.Join(p.path, e.name)
+	if m.effectiveExternalTool(rw) != "" {
+		return m.openExternalToolForFS(fsys, p.remotePrefix(), filePath, p.localWorkDir(), e.size, e.mode, rw, 0)
+	}
 	if err := m.openViewerFSFile(fsys, p.remotePrefix(), filePath, rw, 0); err != nil {
 		m.message = "view: " + err.Error()
 		if p.isSMB() {
@@ -208,6 +214,22 @@ func (m *model) commitArchiveViewPassword(pw string, pend pendingOp) (tea.Model,
 		return m, nil
 	}
 	pend.archive.setPassword(pw)
+	if m.effectiveExternalViewer() != "" {
+		resM, cmd := m.openExternalToolForArchive(
+			pend.archive,
+			pend.archInner,
+			pend.archSize,
+			pend.archMode,
+			pend.archJumpLine,
+			pend.savedPop,
+			pend.archFindQuery,
+			pend.archFindCase,
+		)
+		if m.pop == nil {
+			restoreSaved()
+		}
+		return resM, cmd
+	}
 	err := m.openViewerArchiveEntry(pend.archive, pend.archInner, pend.archSize, pend.archMode, pend.archJumpLine)
 	if err != nil {
 		if isArchivePasswordError(err) {

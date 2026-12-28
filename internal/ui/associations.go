@@ -546,6 +546,9 @@ func (m *model) editAssociations() (tea.Model, tea.Cmd) {
 	if created {
 		m.reloadAssociations(false)
 	}
+	if m.effectiveExternalEditor() != "" {
+		return m.launchExternalTool(true, target, cfgDir, associationsFileName, 0, "", true, nil)
+	}
 	if err := m.openViewerFSFile(hostFS, "", target, true, 0); err != nil {
 		m.message = "associations: " + err.Error()
 		m.openErrorPopup("Associations Error", "Failed to open associations.json:\n"+err.Error())

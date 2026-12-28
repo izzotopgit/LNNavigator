@@ -851,6 +851,19 @@ func (m *model) viewSelectedFindResult(f *findDialogState, rw bool) (tea.Model, 
 			f.statusMsg = "archive is read-only (F3 to view)"
 			return m, nil
 		}
+		if m.effectiveExternalViewer() != "" {
+			f.statusMsg = ""
+			return m.openExternalToolForArchive(
+				f.archive,
+				res.fullPath,
+				res.size,
+				res.mode,
+				res.matchLine,
+				m.pop,
+				string(f.contentBuf),
+				f.caseSensitive,
+			)
+		}
 		if err := m.openViewerArchiveEntry(f.archive, res.fullPath, res.size, res.mode, res.matchLine); err != nil {
 			if isArchivePasswordError(err) {
 				m.promptArchiveViewPassword(
@@ -874,6 +887,10 @@ func (m *model) viewSelectedFindResult(f *findDialogState, rw bool) (tea.Model, 
 		}
 		f.statusMsg = ""
 		return m, nil
+	}
+	if m.effectiveExternalTool(rw) != "" {
+		f.statusMsg = ""
+		return m.openExternalToolForFS(f.fs, f.remotePrefix, res.fullPath, "", res.size, res.mode, rw, res.matchLine)
 	}
 	if err := m.openViewerFSFile(f.fs, f.remotePrefix, res.fullPath, rw, res.matchLine); err != nil {
 		f.statusMsg = "view: " + err.Error()

@@ -7,13 +7,15 @@ An orthodox file manager for the terminal inspired by DOS Navigator
 
 - **Two-panel classic interface** — Classic Gray (default), Classic Blue, and
   custom JSON themes (`~/.config/lnn/themes/*.json`, supporting 256-color,
-  `#rrggbb` truecolor, and ANSI names) via `F9 -> Options`, top menu bar with
-  clock, double-line frames, scrollbars, per-panel footers, and floating Turbo
-  Vision dialogs with drop shadows.
-- **Persistent settings** — Save active theme and per-panel view, sort, and
-  `Attr` preferences to `~/.config/lnn/config.json` (`F9 -> Options -> Save
-  settings`), export starter themes (`Export theme...`), or reload custom
-  themes live without restarting.
+  `#rrggbb` truecolor, and ANSI names) via `F9 -> File -> Settings`, top menu
+  bar with clock, double-line frames, scrollbars, per-panel footers, and
+  floating Turbo Vision dialogs with drop shadows.
+- **Persistent settings & file associations** — Configure theme, internal or
+  external viewer (`F3`) and editor (`F4`), panel state persistence (local
+  panel paths, view, sort, attrs — excluding remotes), auto-save on exit,
+  executable launch, OS opener fallback, and archive thresholds via
+  `F9 -> File -> Settings -> Edit settings...` (`~/.config/lnn/config.json`),
+  and customize extension rules in `~/.config/lnn/associations.json`.
 - **Panel views, navigation & mouse** — Detailed (`Name | Size | Date`), Detailed+Ext,
   and 3-column Brief views (`v`), optional POSIX permissions column (`a`),
   sort modes (`s` or column header click), directory history (`[`/`]` or mouse
@@ -30,11 +32,14 @@ An orthodox file manager for the terminal inspired by DOS Navigator
   (`Alt+F7` / `Ctrl+F` / `F9 -> File -> Find file...`) across local, SFTP, SMB,
   and archive panels with live streaming results, line-number previews, direct
   `F3`/`F4` view/edit, and one-key `Enter` jump-to-result.
-- **Built-in viewer & editor** — Full-screen read-only viewer (`F3`) and text
-  editor (`F4`, 1 MiB limit, save prompt on close).
-- **Archive VFS** — Browse `.zip`, `.tar`, `.tar.gz`/`.tgz`, and
-  `.tar.bz2`/`.tbz2` archives as panels, view members with `F3`, and extract
-  with `F5`.
+- **Built-in or external viewer & editor** — Full-screen internal read-only
+  viewer (`F3`) and text editor (`F4`, 1 MiB limit, in-file `F7`/`/` search,
+  save prompt on close), or configure custom external viewer/editor paths or
+  commands in `File -> Settings -> Edit settings...` (with automatic temp
+  staging for archives and SHA-256 change sync-back for remote edits).
+- **Archive VFS** — Browse `.zip`, `.tar`, `.tar.gz`/`.tgz`, `.tar.bz2`/`.tbz2`,
+  `.7z`, and `.rar` archives (including password-protected archives) on local
+  and remote panels, view members with `F3`, and extract with `F5`.
 - **SSH/SFTP panels** — Browse, view, edit, and copy/move files over SFTP
   (`F9 -> Connections -> SSH`), reading `~/.ssh/config` (including `Include`
   and `ProxyJump`), saving bookmarks to `~/.ssh/lnn_config`, with optional OS
@@ -87,7 +92,7 @@ Alt+F7 / Ctrl+F    recursive file & text content search (jump/view/edit results)
 F8                 delete (danger confirm, default No)
 Insert / Ctrl+T    tag/untag focused item and move down (right-click also tags)
 + / - / *          select by mask / unselect by mask / invert file selection
-F9                 open top pull-down menu (File / Panel / Ops / Connections / Options / Help)
+F9                 open top pull-down menu (File / Panel / Ops / Connections / Help)
 F10 / q / Esc      quit (Esc cancels a running file op)
 Tab                switch panel
 j/k or arrows      move cursor
@@ -117,9 +122,13 @@ internal/ui/borders.go     box-drawing glyphs & ANSI/runewidth helpers
 internal/ui/theme.go       Classic Gray & Classic Blue 256-color palettes
 internal/ui/theme_file.go  JSON theme parser, loader, and exporter
 internal/ui/config.go      config.json persistence & startup options
+internal/ui/settings_ui.go File -> Settings Turbo Vision dialog
+internal/ui/associations.go extension launcher, local exec & read-only temp staging
+internal/ui/external_tools.go external F3 viewer & F4 editor execution and remote sync-back
 internal/ui/menu.go        F9 pull-down top menu & cascading submenus
 internal/ui/popup.go       composited Turbo Vision dialogs & drop shadows
 internal/ui/viewer.go      F3 viewer & F4 editor
+internal/ui/viewer_search.go in-file F7 / '/' viewer & editor search engine
 internal/ui/fsops.go       TUI-free cross-FS copy/move/delete with cancellation
 internal/ui/find.go        TUI-free recursive name/glob & text content search engine
 internal/ui/find_ui.go     Alt+F7 Find File criteria & live streaming results dialogs
