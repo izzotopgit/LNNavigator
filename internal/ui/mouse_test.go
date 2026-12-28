@@ -245,13 +245,13 @@ func TestMouseMenuBarAndSubmenu(t *testing.T) {
 	m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
 
 	rows := strings.Split(m.View(), "\n")
-	optX := findSubstringInRow(t, rows[0], "Options")
+	fileX := findSubstringInRow(t, rows[0], "File")
 	panelX := findSubstringInRow(t, rows[0], "Panel")
 
-	// Click "Options" on row 0 opens Options dropdown (barIdx 4).
-	drive(m, mouseClick(optX, 0))
-	if m.menu == nil || m.menu.barIdx != 4 {
-		t.Fatalf("menu after clicking Options = %+v", m.menu)
+	// Click "File" on row 0 opens File dropdown (barIdx 0).
+	drive(m, mouseClick(fileX, 0))
+	if m.menu == nil || m.menu.barIdx != 0 {
+		t.Fatalf("menu after clicking File = %+v", m.menu)
 	}
 
 	// Click "Panel" switches dropdown to barIdx 1.
@@ -266,27 +266,29 @@ func TestMouseMenuBarAndSubmenu(t *testing.T) {
 		t.Fatal("clicking active menu title should close menu")
 	}
 
-	// Open Options -> click "Theme: Classic Blue" (item 1 -> row 1 + 1 + 1 = 3).
-	drive(m, mouseClick(optX, 0))
-	_, pTop, pLeft, _ := m.menuDropdownBox(m.menu.barIdx, m.menu.itemIdx, 80)
-	drive(m, mouseClick(pLeft+3, pTop+2))
+	// Open File -> click "Settings" (item 8 -> pTop+9) to open cascading submenu,
+	// then click "Theme: Classic Blue" (submenu item 5 -> sTop+6).
+	drive(m, mouseClick(fileX, 0))
+	_, pTop, pLeft, pOuterW := m.menuDropdownBox(m.menu.barIdx, m.menu.itemIdx, 80)
+	drive(m, mouseClick(pLeft+3, pTop+9))
+	if m.menu == nil || !m.menu.subOpen {
+		t.Fatal("expected File -> Settings cascading submenu to open")
+	}
+	_, sTop, sLeft, _, _ := m.subMenuDropdownBox(m.menu, pLeft, pOuterW, 80)
+	drive(m, mouseClick(sLeft+3, sTop+6))
 	if m.menu != nil {
-		t.Fatal("menu should close after selecting item")
+		t.Fatal("menu should close after clicking submenu item")
 	}
 	if m.theme.Name != "Classic Blue" {
 		t.Fatalf("theme = %q, want Classic Blue", m.theme.Name)
 	}
 
-	// Open Options -> click "Themes" (item 2 -> pTop+3) to open cascading submenu,
-	// then click "Classic Gray" (submenu item 0 -> sTop+1).
-	drive(m, mouseClick(optX, 0))
-	_, pTop, pLeft, pOuterW := m.menuDropdownBox(m.menu.barIdx, m.menu.itemIdx, 80)
-	drive(m, mouseClick(pLeft+3, pTop+3))
-	if m.menu == nil || !m.menu.subOpen {
-		t.Fatal("expected Themes cascading submenu to open")
-	}
-	_, sTop, sLeft, _, _ := m.subMenuDropdownBox(m.menu, pLeft, pOuterW, 80)
-	drive(m, mouseClick(sLeft+3, sTop+1))
+	// Open File -> Settings -> click "Theme: Classic Gray" (submenu item 4 -> sTop+5).
+	drive(m, mouseClick(fileX, 0))
+	_, pTop, pLeft, pOuterW = m.menuDropdownBox(m.menu.barIdx, m.menu.itemIdx, 80)
+	drive(m, mouseClick(pLeft+3, pTop+9))
+	_, sTop, sLeft, _, _ = m.subMenuDropdownBox(m.menu, pLeft, pOuterW, 80)
+	drive(m, mouseClick(sLeft+3, sTop+5))
 	if m.menu != nil {
 		t.Fatal("menu should close after clicking submenu item")
 	}
@@ -294,10 +296,10 @@ func TestMouseMenuBarAndSubmenu(t *testing.T) {
 		t.Fatalf("theme = %q, want Classic Gray", m.theme.Name)
 	}
 
-	// Click "Help" on row 0 opens Help dropdown (barIdx 5), clicking "About" opens About popup.
+	// Click "Help" on row 0 opens Help dropdown (barIdx 4), clicking "About" opens About popup.
 	helpX := findSubstringInRow(t, rows[0], "Help")
 	drive(m, mouseClick(helpX, 0))
-	if m.menu == nil || m.menu.barIdx != 5 {
+	if m.menu == nil || m.menu.barIdx != 4 {
 		t.Fatalf("menu after clicking Help = %+v", m.menu)
 	}
 	_, hTop, hLeft, _ := m.menuDropdownBox(m.menu.barIdx, m.menu.itemIdx, 80)
@@ -309,7 +311,7 @@ func TestMouseMenuBarAndSubmenu(t *testing.T) {
 	drive(m, keyType(tea.KeyEsc))
 
 	// Clicking outside open menu closes it.
-	drive(m, mouseClick(optX, 0))
+	drive(m, mouseClick(fileX, 0))
 	drive(m, mouseClick(5, 20))
 	if m.menu != nil {
 		t.Fatal("clicking outside should close menu")

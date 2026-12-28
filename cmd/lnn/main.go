@@ -58,8 +58,10 @@ func main() {
 	defer restoreIcon()
 
 	opts := ui.LaunchOptions{
-		ConfigDir:     *configDir,
-		ThemeOverride: *themeName,
+		ConfigDir:        *configDir,
+		ThemeOverride:    *themeName,
+		LeftDirExplicit:  len(args) >= 1,
+		RightDirExplicit: len(args) >= 1,
 	}
 	p := tea.NewProgram(
 		ui.NewModelWithOptions(leftDir, rightDir, opts),

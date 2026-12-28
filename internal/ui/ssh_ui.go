@@ -975,6 +975,7 @@ func (m *model) closeUnusedRemote(r *remoteFS) {
 }
 
 func (m *model) closeAllRemotes() {
+	m.cleanupOpenTempFiles()
 	seenSSH := make(map[*remoteFS]bool)
 	seenSMB := make(map[*smbClient]bool)
 	seenFTP := make(map[*ftpFS]bool)

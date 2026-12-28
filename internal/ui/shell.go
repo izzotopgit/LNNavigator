@@ -39,24 +39,28 @@ const (
 	shellExecCommand  shellExecKind = iota // bottom prompt command: $SHELL -c <cmd>
 	shellExecOutput                        // Ctrl+O output toggle (optionally chaining to subshell)
 	shellExecSubshell                      // direct interactive $SHELL subshell
+	shellExecBinary                        // direct local executable binary/script
 )
 
 // shellExecRequest describes a foreground terminal handoff.
 type shellExecRequest struct {
-	kind    shellExecKind
-	command string
-	workDir string
-	env     []string
+	kind       shellExecKind
+	command    string
+	execPath   string // full path for shellExecBinary
+	workDir    string
+	env        []string
+	cleanupDir string // optional temp directory deleted when foreground app exits
 }
 
 // shellExecDoneMsg is delivered to model.Update after tea.Exec restores
 // the Bubble Tea terminal.
 type shellExecDoneMsg struct {
-	kind     shellExecKind
-	command  string
-	exitCode int
-	ranShell bool // true when Ctrl+O output view chained into an interactive subshell
-	err      error
+	kind       shellExecKind
+	command    string
+	exitCode   int
+	ranShell   bool // true when Ctrl+O output view chained into an interactive subshell
+	cleanupDir string
+	err        error
 }
 
 // localWorkDir returns the host filesystem directory where local shell
@@ -442,10 +446,11 @@ func (m *model) execShell(req shellExecRequest) tea.Cmd {
 	runner := &shellCommandRunner{req: req}
 	return tea.Exec(runner, func(err error) tea.Msg {
 		return shellExecDoneMsg{
-			kind:     req.kind,
-			command:  req.command,
-			exitCode: runner.exitCode,
-			err:      err,
+			kind:       req.kind,
+			command:    req.command,
+			exitCode:   runner.exitCode,
+			cleanupDir: req.cleanupDir,
+			err:        err,
 		}
 	})
 }
@@ -453,6 +458,9 @@ func (m *model) execShell(req shellExecRequest) tea.Cmd {
 // finishShellExec refreshes panels and restores mouse tracking after a
 // shell command, Ctrl+O output toggle, or interactive subshell returns.
 func (m *model) finishShellExec(msg shellExecDoneMsg) (tea.Model, tea.Cmd) {
+	if msg.cleanupDir != "" {
+		removeReadOnlyTree(msg.cleanupDir)
+	}
 	if msg.kind != shellExecOutput || msg.ranShell {
 		for _, p := range m.panels {
 			p.reload()
@@ -463,7 +471,7 @@ func (m *model) finishShellExec(msg shellExecDoneMsg) (tea.Model, tea.Cmd) {
 	switch {
 	case msg.err != nil:
 		m.message = "shell error: " + msg.err.Error()
-	case msg.kind == shellExecCommand:
+	case msg.kind == shellExecCommand || msg.kind == shellExecBinary:
 		label := msg.command
 		if runewidth.StringWidth(label) > 28 {
 			label = strings.TrimRight(fit(label, 28), " ")
@@ -986,11 +994,16 @@ func (c *shellCommandRunner) Run() error {
 	}
 
 	var cmd *exec.Cmd
-	if c.req.kind == shellExecSubshell {
+	switch c.req.kind {
+	case shellExecSubshell:
 		_, _ = fmt.Fprintf(out, "\n\x1b[1;36m[lnn subshell: %s — type 'exit' or Ctrl+D to return]\x1b[0m\n", c.req.workDir)
 		cmd = exec.Command(sh)
 		cmd.Env = append(append([]string(nil), c.req.env...), "LNN_SUBSHELL=1")
-	} else {
+	case shellExecBinary:
+		_, _ = fmt.Fprintf(out, "\n\x1b[1;36m%s\x1b[0m$ %s\n", c.req.workDir, c.req.command)
+		cmd = exec.Command(c.req.execPath)
+		cmd.Env = c.req.env
+	default:
 		_, _ = fmt.Fprintf(out, "\n\x1b[1;36m%s\x1b[0m$ %s\n", c.req.workDir, c.req.command)
 		cmd = exec.Command(sh, "-c", c.req.command)
 		cmd.Env = c.req.env

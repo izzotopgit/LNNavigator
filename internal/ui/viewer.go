@@ -358,6 +358,9 @@ func (m *model) saveViewer() (tea.Model, tea.Cmd) {
 	v.dirty = false
 	v.fileSize = int64(len(content))
 	m.message = "saved " + v.baseName()
+	if (v.fs == nil || v.fs.ID() == hostFS.ID()) && m.isAssociationsFile(v.path) {
+		m.reloadAssociations(true)
+	}
 	for _, p := range m.panels {
 		p.reload()
 		p.ensureVisible(m.listHeight())

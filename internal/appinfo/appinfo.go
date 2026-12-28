@@ -21,7 +21,7 @@ const (
 // Overridable at link time via:
 //
 //	-ldflags "-X github.com/izzotopgit/lnn/internal/appinfo.Version=X.Y.Z"
-var Version = "0.2.6"
+var Version = "0.2.7"
 
 // DisplayVersion returns Version with a leading "v" for numeric SemVer strings
 // (e.g. "0.1.1" -> "v0.1.1"), leaving labels like "dev" unchanged.

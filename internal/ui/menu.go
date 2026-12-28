@@ -64,7 +64,13 @@ var menuGroups = []menuGroup{
 			{label: "Toggle output", hotkey: 'o', shortcut: "Ctrl+O", run: func(m *model) (tea.Model, tea.Cmd) { return m, m.openOutputScreen() }},
 			{label: "Subshell", hotkey: 's', run: func(m *model) (tea.Model, tea.Cmd) { return m, m.openSubshell() }},
 			{sep: true},
-			{label: "Quit", hotkey: 'q', shortcut: "F10", run: func(m *model) (tea.Model, tea.Cmd) { m.closeAllRemotes(); m.quitting = true; return m, tea.Quit }},
+			{
+				label:    "Settings",
+				hotkey:   't',
+				subItems: func(m *model) []menuEntry { return m.buildSettingsSubmenu() },
+			},
+			{sep: true},
+			{label: "Quit", hotkey: 'q', shortcut: "F10", run: func(m *model) (tea.Model, tea.Cmd) { m.prepareQuit(); return m, tea.Quit }},
 		},
 	},
 	{
@@ -168,36 +174,6 @@ var menuGroups = []menuGroup{
 		},
 	},
 	{
-		title:  "Options",
-		hotkey: 't',
-		items: []menuEntry{
-			{
-				label: "Theme: Classic Gray", hotkey: 'g',
-				checked: func(m *model) bool { return m.themeIdx == 0 },
-				run:     func(m *model) (tea.Model, tea.Cmd) { m.setTheme(0); return m, nil },
-			},
-			{
-				label: "Theme: Classic Blue", hotkey: 'b',
-				checked: func(m *model) bool { return m.themeIdx == 1 },
-				run:     func(m *model) (tea.Model, tea.Cmd) { m.setTheme(1); return m, nil },
-			},
-			{
-				label:    "Themes",
-				hotkey:   't',
-				subItems: func(m *model) []menuEntry { return m.buildThemesSubmenu() },
-			},
-			{sep: true},
-			{
-				label: "Save settings", hotkey: 's',
-				run: func(m *model) (tea.Model, tea.Cmd) { m.saveSettings(); return m, nil },
-			},
-			{
-				label: "Export theme...", hotkey: 'e',
-				run: func(m *model) (tea.Model, tea.Cmd) { m.startExportTheme(); return m, nil },
-			},
-		},
-	},
-	{
 		title:  "Help",
 		hotkey: 'h',
 		items: []menuEntry{
@@ -214,21 +190,48 @@ var menuGroups = []menuGroup{
 	},
 }
 
-// buildThemesSubmenu lists all built-in and custom themes discovered in
-// <configDir>/themes/*.json, plus a live reload action.
-func (m *model) buildThemesSubmenu() []menuEntry {
+// buildSettingsSubmenu populates the cascading File -> Settings submenu:
+// Settings dialog, associations.json editor, Save settings, all built-in
+// and custom themes, plus Export/Reload themes.
+func (m *model) buildSettingsSubmenu() []menuEntry {
 	if len(m.themes) == 0 {
 		m.themes = builtinLoadedThemes()
 	}
-	items := make([]menuEntry, 0, len(m.themes)+2)
+	items := make([]menuEntry, 0, len(m.themes)+8)
+	items = append(items,
+		menuEntry{
+			label:  "Edit settings...",
+			hotkey: 's',
+			run:    func(m *model) (tea.Model, tea.Cmd) { m.openSettingsDialog(); return m, nil },
+		},
+		menuEntry{
+			label:  "Edit associations...",
+			hotkey: 'a',
+			run:    func(m *model) (tea.Model, tea.Cmd) { return m.editAssociations() },
+		},
+		menuEntry{
+			label:  "Save settings",
+			hotkey: 'w',
+			run:    func(m *model) (tea.Model, tea.Cmd) { m.saveSettings(); return m, nil },
+		},
+		menuEntry{sep: true},
+	)
 	for i, lt := range m.themes {
 		idx := i // capture loop index
 		hint := "custom"
 		if lt.builtin {
 			hint = "built-in"
 		}
+		var hk rune
+		switch idx {
+		case 0:
+			hk = 'g'
+		case 1:
+			hk = 'b'
+		}
 		items = append(items, menuEntry{
-			label:    lt.theme.Name,
+			label:    "Theme: " + lt.theme.Name,
+			hotkey:   hk,
 			shortcut: hint,
 			checked:  func(m *model) bool { return m.themeIdx == idx },
 			run:      func(m *model) (tea.Model, tea.Cmd) { m.setTheme(idx); return m, nil },
@@ -236,6 +239,11 @@ func (m *model) buildThemesSubmenu() []menuEntry {
 	}
 	items = append(items,
 		menuEntry{sep: true},
+		menuEntry{
+			label:  "Export theme...",
+			hotkey: 'e',
+			run:    func(m *model) (tea.Model, tea.Cmd) { m.startExportTheme(); return m, nil },
+		},
 		menuEntry{
 			label:  "Reload themes",
 			hotkey: 'r',

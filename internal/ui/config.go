@@ -24,17 +24,21 @@ func intPtr(v int) *int { return &v }
 
 // LaunchOptions configures startup settings loading for lnn.
 type LaunchOptions struct {
-	ConfigDir     string // empty uses defaultLNNConfigDir()
-	ThemeOverride string // optional --theme CLI override
+	ConfigDir        string // empty uses defaultLNNConfigDir()
+	ThemeOverride    string // optional --theme CLI override
+	LeftDirExplicit  bool   // true when left directory came from CLI args
+	RightDirExplicit bool   // true when right directory came from CLI args
 }
 
-// panelConfig stores per-panel display preferences in config.json.
+// panelConfig stores per-panel display preferences and optional saved
+// local directory path in config.json.
 // ShowAttr is a *bool so omitting the field preserves the default (true)
 // instead of collapsing to Go's zero value (false).
 type panelConfig struct {
 	ViewMode string `json:"view_mode,omitempty"`
 	SortMode string `json:"sort_mode,omitempty"`
 	ShowAttr *bool  `json:"show_attr,omitempty"`
+	Path     string `json:"path,omitempty"`
 }
 
 // appConfig is the on-disk JSON schema for ~/.config/lnn/config.json.
@@ -42,6 +46,10 @@ type appConfig struct {
 	Theme                 string      `json:"theme,omitempty"`
 	Left                  panelConfig `json:"left,omitempty"`
 	Right                 panelConfig `json:"right,omitempty"`
+	SavePanelState        *bool       `json:"save_panel_state,omitempty"`
+	SavePanelPaths        *bool       `json:"save_panel_paths,omitempty"`
+	RunExecutables        *bool       `json:"run_executables,omitempty"`
+	FallbackOSOpen        *bool       `json:"fallback_os_open,omitempty"`
 	RemoteArchivePromptMB *int        `json:"remote_archive_prompt_mb,omitempty"`
 	LocalTarPromptMB      *int        `json:"local_tar_prompt_mb,omitempty"`
 }
@@ -154,18 +162,35 @@ func (m *model) effectiveLocalTarPromptMB() int {
 	return defaultLocalTarPromptMB
 }
 
+func isExistingDir(p string) bool {
+	if p == "" {
+		return false
+	}
+	info, err := os.Stat(p)
+	return err == nil && info.IsDir()
+}
+
 func (m *model) currentAppConfig() appConfig {
 	capture := func(p *panel) panelConfig {
-		return panelConfig{
-			ViewMode: formatViewModeConfig(p.viewMode),
-			SortMode: formatSortModeConfig(p.sortMode),
-			ShowAttr: boolPtr(p.showAttr),
+		var pc panelConfig
+		if m.savePanelState {
+			pc.ViewMode = formatViewModeConfig(p.viewMode)
+			pc.SortMode = formatSortModeConfig(p.sortMode)
+			pc.ShowAttr = boolPtr(p.showAttr)
 		}
+		if m.savePanelPaths && !p.isRemote() && !p.isVirtualBrowser() && p.path != "" {
+			pc.Path = p.path
+		}
+		return pc
 	}
 	cfg := appConfig{
 		Theme:                 m.theme.Name,
 		Left:                  capture(m.panels[0]),
 		Right:                 capture(m.panels[1]),
+		SavePanelState:        boolPtr(m.savePanelState),
+		SavePanelPaths:        boolPtr(m.savePanelPaths),
+		RunExecutables:        boolPtr(m.runExecutables),
+		FallbackOSOpen:        boolPtr(m.fallbackOSOpen),
 		RemoteArchivePromptMB: intPtr(m.effectiveRemoteArchivePromptMB()),
 	}
 	if m.localTarPromptMB != nil {
@@ -190,12 +215,36 @@ func applyPanelConfig(p *panel, pc panelConfig, listH int) {
 	p.ensureVisible(listH)
 }
 
-// applyAppConfig applies saved theme and panel defaults, returning a
-// non-fatal warning message if the saved theme is no longer available.
-func (m *model) applyAppConfig(cfg appConfig) string {
+// applyAppConfig applies saved settings, theme, and optional panel
+// paths/state, returning a non-fatal warning if the saved theme is missing.
+func (m *model) applyAppConfig(cfg appConfig, leftExplicit, rightExplicit bool) string {
+	if cfg.SavePanelState != nil {
+		m.savePanelState = *cfg.SavePanelState
+	}
+	if cfg.SavePanelPaths != nil {
+		m.savePanelPaths = *cfg.SavePanelPaths
+	}
+	if cfg.RunExecutables != nil {
+		m.runExecutables = *cfg.RunExecutables
+	}
+	if cfg.FallbackOSOpen != nil {
+		m.fallbackOSOpen = *cfg.FallbackOSOpen
+	}
+
+	if m.savePanelPaths {
+		if !leftExplicit && isExistingDir(cfg.Left.Path) {
+			m.panels[0] = newPanel(cfg.Left.Path)
+		}
+		if !rightExplicit && isExistingDir(cfg.Right.Path) {
+			m.panels[1] = newPanel(cfg.Right.Path)
+		}
+	}
+
 	lh := m.listHeight()
-	applyPanelConfig(m.panels[0], cfg.Left, lh)
-	applyPanelConfig(m.panels[1], cfg.Right, lh)
+	if m.savePanelState {
+		applyPanelConfig(m.panels[0], cfg.Left, lh)
+		applyPanelConfig(m.panels[1], cfg.Right, lh)
+	}
 
 	if cfg.RemoteArchivePromptMB != nil {
 		m.remoteArchivePromptMB = intPtr(*cfg.RemoteArchivePromptMB)
@@ -254,8 +303,8 @@ func (m *model) activeThemeSpec() themeFile {
 	return classicGraySpec
 }
 
-// saveSettings persists the active theme and both panels' view/sort/attr
-// preferences to <configDir>/config.json.
+// saveSettings persists settings, theme, and (when enabled) panel
+// state/local paths to <configDir>/config.json.
 func (m *model) saveSettings() {
 	cfgDir := m.configDirPath()
 	path, err := saveAppConfig(cfgDir, m.currentAppConfig())
@@ -264,7 +313,20 @@ func (m *model) saveSettings() {
 		m.openErrorPopup("Config Error", "Failed to save settings:\n"+err.Error())
 		return
 	}
+	m.hasSavedConfig = true
 	m.message = "saved settings: " + path
+}
+
+// prepareQuit auto-saves panel state/local paths when configured,
+// closes remote sessions and staged temp files, and marks the model quitting.
+// Saving happens before closeAllRemotes so remote panels stay identifiable
+// and are excluded from saved paths.
+func (m *model) prepareQuit() {
+	if m.configDir != "" && m.hasSavedConfig && (m.savePanelState || m.savePanelPaths) {
+		_, _ = saveAppConfig(m.configDir, m.currentAppConfig())
+	}
+	m.closeAllRemotes()
+	m.quitting = true
 }
 
 // startExportTheme opens a DN input popup to export the active palette
